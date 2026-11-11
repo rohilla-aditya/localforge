@@ -10,7 +10,7 @@ from typing import AsyncIterator
 
 import psutil
 
-from src.backends.ollama import OllamaBackend
+from src.backends.ollama import OLLAMA_BASE_URL, OllamaBackend
 from src.models.schemas import Gemma4Variant, ModelInfo
 
 logger = logging.getLogger(__name__)
@@ -66,7 +66,7 @@ class Gemma4Backend(OllamaBackend):
 
     def __init__(
         self,
-        base_url: str = "http://localhost:11434",
+        base_url: str = OLLAMA_BASE_URL,
         variant: Gemma4Variant | None = None,
         system_prompt: str = INDIC_SYSTEM_PROMPT,
         timeout: float = 180.0,

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
@@ -11,6 +13,9 @@ from src.db.logger import log_request
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["inference"])
+
+# Keep references to in-flight log writes so they are not garbage-collected.
+_pending_logs: set[asyncio.Future] = set()
 
 
 @router.post("/inference", response_model=InferenceResponse)
@@ -45,8 +50,12 @@ async def inference(body: InferenceRequest, request: Request) -> InferenceRespon
 @router.post("/inference/stream")
 async def inference_stream(body: InferenceRequest, request: Request) -> StreamingResponse:
     engine = request.app.state.engine
+    backend_name = engine.backend_name_for(body.model)
 
     async def event_generator():
+        start = time.perf_counter()
+        ttft_ms: float | None = None
+        error: str | None = None
         try:
             async for chunk in engine.stream(
                 model=body.model,
@@ -55,13 +64,38 @@ async def inference_stream(body: InferenceRequest, request: Request) -> Streamin
                 max_tokens=body.max_tokens,
                 system=body.system,
             ):
+                if ttft_ms is None:
+                    ttft_ms = round((time.perf_counter() - start) * 1000, 2)
                 yield f"data: {json.dumps({'text': chunk})}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            # Client went away mid-stream. Can't yield any more; just record it.
+            error = "client disconnected"
+            raise
         except ConnectionError as e:
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            error = str(e)
+            yield f"data: {json.dumps({'error': error})}\n\n"
         except Exception as e:
             logger.exception("Stream error")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            error = str(e)
+            yield f"data: {json.dumps({'error': error})}\n\n"
         finally:
-            yield "data: [DONE]\n\n"
+            latency_ms = round((time.perf_counter() - start) * 1000, 2)
+            # Shield so the DB write survives the task being cancelled on disconnect.
+            log = asyncio.ensure_future(log_request(
+                model=body.model,
+                backend=backend_name,
+                latency_ms=latency_ms,
+                success=error is None,
+                error=error,
+                stream=True,
+                ttft_ms=ttft_ms,
+            ))
+            _pending_logs.add(log)
+            log.add_done_callback(_pending_logs.discard)
+            try:
+                await asyncio.shield(log)
+            except asyncio.CancelledError:
+                pass
+        yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

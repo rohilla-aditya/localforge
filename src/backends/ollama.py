@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import AsyncIterator
 
 import httpx
@@ -11,7 +12,8 @@ from src.models.schemas import ModelInfo
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_BASE_URL = "http://localhost:11434"
+# Overridable so the API can reach Ollama in another container (see docker-compose.yml).
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 
 
 class OllamaBackend(Backend):

@@ -141,7 +141,16 @@ Async SQLite via `aiosqlite` + `sqlmodel`. Schema:
 | `completion_tokens` | int | |
 | `latency_ms` | float | end-to-end wall time |
 | `success` | bool | |
-| `error` | str? | populated on failure |
+| `error` | str? | populated on failure; `client disconnected` for aborted streams |
+| `stream` | bool | true for `/v1/inference/stream` requests |
+| `ttft_ms` | float? | time to first token (streaming only; null if no token was produced) |
+
+Columns added after the table was first created are listed in `_ADDED_COLUMNS` and added
+to existing databases by `init_db()` on startup (`ALTER TABLE ... ADD COLUMN`). There is no
+other migration tooling — destructive schema changes need a manual step.
+
+Streaming requests log 0 for `prompt_tokens` / `completion_tokens`: backends yield only text
+chunks, not usage counts.
 
 ---
 
@@ -191,9 +200,17 @@ Client
   → POST /v1/inference/stream
   → inference.py router → EventSourceResponse
   → InferenceEngine.stream() → AsyncIterator[chunk]
-  ← SSE: data: <chunk>\n\n  (per token)
+  ← SSE: data: {"text": <chunk>}\n\n  (per token; first one stamps ttft_ms)
+  ← SSE: data: {"error": ...}\n\n     (on backend failure)
   ← SSE: data: [DONE]\n\n
+  → log_request(stream=True, latency_ms, ttft_ms, success/error)
+      written in `finally`, shielded from cancellation so client
+      disconnects are logged too
 ```
+
+Gemma 4 is a thinking model and its thinking tokens are not streamed, so `ttft_ms` is
+dominated by the thinking phase (~60 s for `gemma4:26b` on a short prompt). A small
+`max_tokens` can be fully consumed by thinking, producing an empty stream.
 
 ---
 
@@ -222,7 +239,7 @@ Services:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama daemon URL |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama daemon URL (read by `OllamaBackend` and `Gemma4Backend`) |
 | `DEFAULT_MODEL` | `gemma4:26b` | Model used when none specified |
 | `LOG_LEVEL` | `info` | Uvicorn log level |
 
@@ -251,5 +268,7 @@ The `Gemma4Backend` auto-selects based on `psutil.virtual_memory()` at startup.
 
 ## Known Issues / TODOs
 
-- No request logging for streaming endpoints (latency not captured)
+- `DEFAULT_MODEL` and `LOG_LEVEL` env vars are set in docker-compose but not read by the code
+- Streaming requests don't record token counts
+- Thinking tokens aren't streamed, so clients see nothing during Gemma 4's thinking phase
 - No authentication / API key layer

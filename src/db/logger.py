@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlmodel import SQLModel, Field, select
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 
@@ -28,12 +29,28 @@ class RequestLog(SQLModel, table=True):
     latency_ms: float
     success: bool = Field(default=True)
     error: Optional[str] = Field(default=None)
+    stream: bool = Field(default=False)
+    ttft_ms: Optional[float] = Field(default=None)  # time to first token (streaming only)
+
+
+# Columns added after the table was first created. create_all() never alters an
+# existing table, so add these to older databases on startup.
+_ADDED_COLUMNS = {
+    "stream": "BOOLEAN NOT NULL DEFAULT 0",
+    "ttft_ms": "FLOAT",
+}
 
 
 async def init_db() -> None:
-    """Create tables on startup."""
+    """Create tables on startup and add any columns missing from older databases."""
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+        rows = await conn.execute(text("PRAGMA table_info(requestlog)"))
+        existing = {row[1] for row in rows}
+        for name, ddl in _ADDED_COLUMNS.items():
+            if name not in existing:
+                await conn.execute(text(f"ALTER TABLE requestlog ADD COLUMN {name} {ddl}"))
+                logger.info("Migrated requestlog: added column '%s'", name)
 
 
 async def log_request(
@@ -44,6 +61,8 @@ async def log_request(
     completion_tokens: int = 0,
     success: bool = True,
     error: str | None = None,
+    stream: bool = False,
+    ttft_ms: float | None = None,
 ) -> None:
     """Write a single request record to the database."""
     record = RequestLog(
@@ -54,6 +73,8 @@ async def log_request(
         latency_ms=latency_ms,
         success=success,
         error=error,
+        stream=stream,
+        ttft_ms=ttft_ms,
     )
     try:
         async with AsyncSessionLocal() as session:

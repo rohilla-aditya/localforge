@@ -139,6 +139,11 @@ class InferenceEngine:
         ollama: OllamaBackend = self.backends["ollama"]  # type: ignore[assignment]
         await ollama.close()
 
+    def backend_name_for(self, model: str) -> str:
+        """Name of the backend a model string routes to (e.g. 'gemma4', 'ollama')."""
+        backend, _ = self._resolve(model)
+        return self._backend_name(backend)
+
     def _backend_name(self, backend: Backend) -> str:
         for name, b in self.backends.items():
             if b is backend:
