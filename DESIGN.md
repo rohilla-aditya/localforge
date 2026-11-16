@@ -58,9 +58,9 @@ Localforge is a local-first ML inference platform. It exposes a unified REST API
 │  └────────────┘   └──────────────┘   └──────────────────────┘   │
 │                                                                  │
 │  ┌───────────────────────────────────┐                           │
-│  │  RequestLogger (SQLite / aiosqlite│                           │
-│  │  logs every request: model,       │                           │
-│  │  backend, tokens, latency, errors │                           │
+│  │  RequestLogMiddleware → SQLite    │                           │
+│  │  one row per generation request:  │                           │
+│  │  tokens, timings, finish reason   │                           │
 │  └───────────────────────────────────┘                           │
 └──────────────────────────────────────────────────────────────────┘
 
@@ -82,19 +82,23 @@ Central routing layer. All API handlers call into this.
 
 | Method | Description |
 |--------|-------------|
-| `infer(...)` | Non-streaming completion, returns `InferenceResponse` with latency |
-| `stream(...)` | Async generator of text chunks (SSE) |
+| `infer(...)` | Non-streaming completion → `InferenceResponse` (text, thinking, usage, timings) |
+| `stream(...)` | Async generator of `StreamChunk`s (thinking / text, then a final chunk with stats) |
 | `embed(...)` | Delegates to backend's `embed()` |
 | `warmup(model)` | Sends a 1-token probe at startup to pre-load model |
 | `list_all_models()` | Aggregates model lists from all backends |
 | `health_all()` | Returns per-backend health booleans |
 
+`_resolve(model)` strips routing prefixes (`ollama/`, `hf/`, `huggingface/`) before calling the
+backend; `gemma4…` names are passed through whole. Every call also records model, backend,
+stats and errors onto the current `RequestTrace` (see Observability).
+
 ### `src/backends/` — Backend Adapters
 All backends implement `src/backends/base.py::Backend` (ABC):
 
 ```
-generate(prompt, model, temperature, max_tokens, system) → (text, prompt_tokens, completion_tokens)
-stream(...)  → AsyncIterator[str]
+generate(prompt, model, temperature, max_tokens, system, think) → GenerationResult(text, thinking, stats)
+stream(...)  → AsyncIterator[StreamChunk(text, thinking, stats)]   # stats only on the last chunk
 embed(texts, model) → list[list[float]]
 list_models() → list[ModelInfo]
 health_check() → bool
@@ -105,6 +109,12 @@ health_check() → bool
 | `Gemma4Backend` | `gemma4.py` | Default. Auto-selects e4b/12b/26b based on available RAM via `psutil` |
 | `OllamaBackend` | `ollama.py` | HTTP client to local Ollama daemon (`OLLAMA_BASE_URL`, default `:11434`) |
 | `HuggingFaceBackend` | `huggingface.py` | Loads models locally; `sentence-transformers` for embeddings, IndicTrans2 for translation |
+
+`GenerationStats` holds real token counts (`completion_tokens` includes thinking tokens), the
+finish reason, and backend timings (`load_ms`, `prompt_eval_ms`, `eval_ms`, derived `decode_tps`).
+Ollama reports all of these; the HF backend counts tokens with its tokenizer and reports one
+combined duration. `think` (bool | None) turns reasoning on/off for thinking models; `None` keeps
+the model's default. A model missing from Ollama raises `ModelNotFoundError` (→ HTTP 404).
 
 ### `src/api/` — Route Handlers
 
@@ -128,7 +138,13 @@ All request/response types live here. Notable defaults:
 - `DEFAULT_MODEL = "gemma4:26b"`
 - `max_tokens` capped at 32768 (accommodates thinking models)
 
-### `src/db/logger.py` — Observability
+### `src/api/request_log.py` + `src/db/logger.py` — Observability
+`RequestLogMiddleware` (pure ASGI, so streaming passes through untouched) wraps every
+`/v1/inference*` and `/v1/apps/*` request. It puts a `RequestTrace` in a context variable,
+the engine fills it in, and the middleware writes exactly one row when the response ends —
+completed, failed, or abandoned by the client. Routes never log. The write is shielded from
+cancellation so disconnects are recorded. `/health` and `/v1/models` are not logged.
+
 Async SQLite via `aiosqlite` + `sqlmodel`. Schema:
 
 | Column | Type | Notes |
@@ -140,17 +156,22 @@ Async SQLite via `aiosqlite` + `sqlmodel`. Schema:
 | `prompt_tokens` | int | |
 | `completion_tokens` | int | |
 | `latency_ms` | float | end-to-end wall time |
-| `success` | bool | |
-| `error` | str? | populated on failure; `client disconnected` for aborted streams |
+| `success` | bool | false for errors and cancellations |
+| `error` | str? | populated on failure; `client disconnected` for aborted requests |
+| `endpoint` | str? | request path |
+| `status_code` | int? | HTTP status |
+| `finish_reason` | str? | `stop`, `length`, `cancelled` or `error` |
 | `stream` | bool | true for `/v1/inference/stream` requests |
-| `ttft_ms` | float? | time to first token (streaming only; null if no token was produced) |
+| `ttft_ms` | float? | time to first token, thinking included (streaming only) |
+| `load_ms` | float? | model load into memory — large values mean a cold start |
+| `prompt_eval_ms` | float? | prompt processing (prefill) |
+| `eval_ms` | float? | output generation (decode) |
+| `decode_tps` | float? | `completion_tokens / eval_ms` |
 
 Columns added after the table was first created are listed in `_ADDED_COLUMNS` and added
 to existing databases by `init_db()` on startup (`ALTER TABLE ... ADD COLUMN`). There is no
 other migration tooling — destructive schema changes need a manual step.
 
-Streaming requests log 0 for `prompt_tokens` / `completion_tokens`: backends yield only text
-chunks, not usage counts.
 
 ---
 
@@ -199,18 +220,22 @@ Client
 Client
   → POST /v1/inference/stream
   → inference.py router → EventSourceResponse
-  → InferenceEngine.stream() → AsyncIterator[chunk]
-  ← SSE: data: {"text": <chunk>}\n\n  (per token; first one stamps ttft_ms)
-  ← SSE: data: {"error": ...}\n\n     (on backend failure)
+  → InferenceEngine.stream() → AsyncIterator[StreamChunk]
+  ← SSE: data: {"thinking": ...}\n\n   (reasoning tokens, thinking models only)
+  ← SSE: data: {"text": ...}\n\n       (answer tokens)
+  ← SSE: data: {"done": true, "finish_reason", "usage", "timings"}\n\n
+     or data: {"error": ...}\n\n       (on backend failure)
   ← SSE: data: [DONE]\n\n
-  → log_request(stream=True, latency_ms, ttft_ms, success/error)
-      written in `finally`, shielded from cancellation so client
-      disconnects are logged too
+  → RequestLogMiddleware writes the row when the response ends
 ```
 
-Gemma 4 is a thinking model and its thinking tokens are not streamed, so `ttft_ms` is
-dominated by the thinking phase (~60 s for `gemma4:26b` on a short prompt). A small
-`max_tokens` can be fully consumed by thinking, producing an empty stream.
+Gemma 4 thinks by default: on a short prompt it produced ~450-740 thinking tokens before a
+5-token answer. Streaming those as `thinking` events means clients see output after
+prefill (~15 s on the dev machine) instead of after thinking finishes (~75 s). Pass
+`"think": false` when reasoning isn't needed: it cut the same request from 141 s to 5 s.
+`completion_tokens` and `max_tokens` include thinking tokens, so a small `max_tokens` with
+thinking on can end before any answer text (`finish_reason: "length"`). The summarizer
+sends `think: false` for this reason.
 
 ---
 
@@ -269,6 +294,6 @@ The `Gemma4Backend` auto-selects based on `psutil.virtual_memory()` at startup.
 ## Known Issues / TODOs
 
 - `DEFAULT_MODEL` and `LOG_LEVEL` env vars are set in docker-compose but not read by the code
-- Streaming requests don't record token counts
-- Thinking tokens aren't streamed, so clients see nothing during Gemma 4's thinking phase
+- Default `gemma4:26b` (~16 GB) on a 24 GB machine swaps heavily: prefill ~9 tok/s, decode ~6-9 tok/s.
+  `_select_variant()` picks 26b for anything over 16 GB RAM, and `DEFAULT_MODEL` is hardcoded to 26b
 - No authentication / API key layer

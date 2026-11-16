@@ -7,7 +7,13 @@ from typing import AsyncIterator
 
 import httpx
 
-from src.backends.base import Backend
+from src.backends.base import (
+    Backend,
+    GenerationResult,
+    GenerationStats,
+    ModelNotFoundError,
+    StreamChunk,
+)
 from src.models.schemas import ModelInfo
 
 logger = logging.getLogger(__name__)
@@ -37,8 +43,81 @@ class OllamaBackend(Backend):
             await self._client.aclose()
 
     # ------------------------------------------------------------------
-    # Backend interface
+    # Request helpers
     # ------------------------------------------------------------------
+
+    def _connection_error(self, e: Exception) -> ConnectionError:
+        logger.error("Ollama connection error: %s", e)
+        return ConnectionError(f"Cannot reach Ollama at {self.base_url}: {e}")
+
+    @staticmethod
+    def _raise_for_status(response: httpx.Response, model: str) -> None:
+        if response.is_success:
+            return
+        try:
+            message = response.json().get("error", response.text)
+        except ValueError:
+            message = response.text
+        if response.status_code == 404:
+            raise ModelNotFoundError(f"Model '{model}' is not available in Ollama: {message}")
+        raise RuntimeError(f"Ollama returned HTTP {response.status_code}: {message}")
+
+    @staticmethod
+    def _options(temperature: float, max_tokens: int, extra: dict | None = None) -> dict:
+        return {
+            **(extra or {}),
+            "temperature": temperature,
+            "num_predict": max_tokens,
+            "num_gpu": 99,  # offload all layers to GPU (Metal on Apple Silicon)
+        }
+
+    async def _complete(self, path: str, payload: dict, extract) -> GenerationResult:
+        client = await self._get_client()
+        try:
+            response = await client.post(path, json={**payload, "stream": False})
+        except httpx.ConnectError as e:
+            raise self._connection_error(e) from e
+        self._raise_for_status(response, payload["model"])
+        data = response.json()
+        text, thinking = extract(data)
+        return GenerationResult(text=text, thinking=thinking or None, stats=_stats(data))
+
+    async def _stream(self, path: str, payload: dict, extract) -> AsyncIterator[StreamChunk]:
+        client = await self._get_client()
+        try:
+            async with client.stream("POST", path, json={**payload, "stream": True}) as response:
+                if not response.is_success:
+                    await response.aread()
+                    self._raise_for_status(response, payload["model"])
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if "error" in data:  # Ollama reports mid-stream failures in-band
+                        raise RuntimeError(f"Ollama error: {data['error']}")
+                    text, thinking = extract(data)
+                    if text or thinking:
+                        yield StreamChunk(text=text, thinking=thinking)
+                    if data.get("done"):
+                        yield StreamChunk(stats=_stats(data))
+                        return
+        except httpx.ConnectError as e:
+            raise self._connection_error(e) from e
+
+    # ------------------------------------------------------------------
+    # Backend interface (/api/generate)
+    # ------------------------------------------------------------------
+
+    def _generate_payload(self, prompt, model, temperature, max_tokens, system, think) -> dict:
+        payload: dict = {"model": model, "prompt": prompt, "options": self._options(temperature, max_tokens)}
+        if system:
+            payload["system"] = system
+        if think is not None:
+            payload["think"] = think
+        return payload
 
     async def generate(
         self,
@@ -47,35 +126,10 @@ class OllamaBackend(Backend):
         temperature: float = 0.7,
         max_tokens: int = 4096,
         system: str | None = None,
-    ) -> tuple[str, int, int]:
-        client = await self._get_client()
-        payload: dict = {
-            "model": model,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": temperature,
-                "num_predict": max_tokens,
-                "num_gpu": 99,  # offload all layers to GPU (Metal on Apple Silicon)
-            },
-        }
-        if system:
-            payload["system"] = system
-
-        try:
-            response = await client.post("/api/generate", json=payload)
-            response.raise_for_status()
-            data = response.json()
-            text = data.get("response", "")
-            prompt_tokens = data.get("prompt_eval_count", 0)
-            completion_tokens = data.get("eval_count", 0)
-            return text, prompt_tokens, completion_tokens
-        except httpx.ConnectError as e:
-            logger.error("Ollama connection error: %s", e)
-            raise ConnectionError(f"Cannot reach Ollama at {self.base_url}: {e}") from e
-        except httpx.HTTPStatusError as e:
-            logger.error("Ollama HTTP error %s: %s", e.response.status_code, e.response.text)
-            raise
+        think: bool | None = None,
+    ) -> GenerationResult:
+        payload = self._generate_payload(prompt, model, temperature, max_tokens, system, think)
+        return await self._complete("/api/generate", payload, _generate_parts)
 
     async def stream(
         self,
@@ -84,39 +138,11 @@ class OllamaBackend(Backend):
         temperature: float = 0.7,
         max_tokens: int = 4096,
         system: str | None = None,
-    ) -> AsyncIterator[str]:
-        client = await self._get_client()
-        payload: dict = {
-            "model": model,
-            "prompt": prompt,
-            "stream": True,
-            "options": {
-                "temperature": temperature,
-                "num_predict": max_tokens,
-                "num_gpu": 99,  # offload all layers to GPU (Metal on Apple Silicon)
-            },
-        }
-        if system:
-            payload["system"] = system
-
-        try:
-            async with client.stream("POST", "/api/generate", json=payload) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line:
-                        continue
-                    try:
-                        chunk = json.loads(line)
-                        token = chunk.get("response", "")
-                        if token:
-                            yield token
-                        if chunk.get("done"):
-                            break
-                    except json.JSONDecodeError:
-                        continue
-        except httpx.ConnectError as e:
-            logger.error("Ollama stream connection error: %s", e)
-            raise ConnectionError(f"Cannot reach Ollama at {self.base_url}: {e}") from e
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        payload = self._generate_payload(prompt, model, temperature, max_tokens, system, think)
+        async for chunk in self._stream("/api/generate", payload, _generate_parts):
+            yield chunk
 
     async def embed(
         self,
@@ -190,94 +216,77 @@ class OllamaBackend(Backend):
         except httpx.ConnectError as e:
             raise ConnectionError(f"Cannot reach Ollama at {self.base_url}: {e}") from e
 
+    # ------------------------------------------------------------------
+    # Chat API (/api/chat) — preferred for Gemma 4 and instruction-tuned models
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _chat_payload(messages: list[dict], model: str, options: dict | None, system: str | None, think: bool | None) -> dict:
+        all_messages = [{"role": "system", "content": system}] if system else []
+        all_messages.extend(messages)
+        payload: dict = {"model": model, "messages": all_messages, "options": options or {}}
+        if think is not None:
+            payload["think"] = think
+        return payload
+
+    async def chat_generate(
+        self,
+        messages: list[dict],
+        model: str,
+        options: dict | None = None,
+        system: str | None = None,
+        think: bool | None = None,
+    ) -> GenerationResult:
+        payload = self._chat_payload(messages, model, options, system, think)
+        return await self._complete("/api/chat", payload, _chat_parts)
+
+    async def chat_stream(
+        self,
+        messages: list[dict],
+        model: str,
+        options: dict | None = None,
+        system: str | None = None,
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        payload = self._chat_payload(messages, model, options, system, think)
+        async for chunk in self._stream("/api/chat", payload, _chat_parts):
+            yield chunk
+
     async def chat(
         self,
         messages: list[dict],
         model: str,
         options: dict | None = None,
         system: str | None = None,
-        stream: bool = False,
-    ) -> str | AsyncIterator[str]:
-        """
-        Call Ollama's /api/chat endpoint.
-        Preferred for Gemma 4 and instruction-tuned models.
+        think: bool | None = None,
+    ) -> str:
+        """Convenience wrapper: answer text only (thinking and stats dropped)."""
+        result = await self.chat_generate(messages, model, options, system, think)
+        return result.text
 
-        messages: list of {"role": "user"|"assistant"|"system", "content": "..."}
-        Returns the full response text (or an async iterator if stream=True).
-        """
-        client = await self._get_client()
 
-        all_messages = []
-        if system:
-            all_messages.append({"role": "system", "content": system})
-        all_messages.extend(messages)
+# ── Ollama response parsing ───────────────────────────────────────────────────
 
-        payload: dict = {
-            "model": model,
-            "messages": all_messages,
-            "stream": stream,
-            "options": options or {},
-        }
+def _ns_to_ms(value) -> float | None:
+    return round(value / 1e6, 2) if isinstance(value, (int, float)) else None
 
-        try:
-            if not stream:
-                response = await client.post("/api/chat", json=payload)
-                response.raise_for_status()
-                data = response.json()
-                return data.get("message", {}).get("content", "")
-            else:
-                return self._chat_stream(client, payload)
-        except httpx.ConnectError as e:
-            raise ConnectionError(f"Cannot reach Ollama at {self.base_url}: {e}") from e
 
-    async def gemma4_chat(
-        self,
-        prompt: str,
-        model: str = "gemma4:26b",
-        temperature: float = 0.7,
-        top_p: float = 0.95,
-        top_k: int = 64,
-        repeat_penalty: float = 1.1,
-        max_tokens: int = 4096,
-        system: str | None = None,
-    ) -> tuple[str, int, int]:
-        """
-        Convenience wrapper for Gemma 4 via /api/chat with recommended defaults.
-        Returns (text, prompt_tokens, completion_tokens).
-        """
-        options = {
-            "temperature": temperature,
-            "top_p": top_p,
-            "top_k": top_k,
-            "repeat_penalty": repeat_penalty,
-            "num_predict": max_tokens,
-            "num_gpu": 99,  # offload all layers to GPU (Metal on Apple Silicon)
-        }
-        text = await self.chat(
-            messages=[{"role": "user", "content": prompt}],
-            model=model,
-            options=options,
-            system=system,
-            stream=False,
-        )
-        prompt_tokens = len(prompt.split())
-        completion_tokens = len(str(text).split())
-        return str(text), prompt_tokens, completion_tokens
+def _stats(data: dict) -> GenerationStats:
+    """Ollama's final message carries real token counts and nanosecond timings."""
+    return GenerationStats(
+        prompt_tokens=data.get("prompt_eval_count", 0),
+        completion_tokens=data.get("eval_count", 0),
+        finish_reason=data.get("done_reason"),
+        load_ms=_ns_to_ms(data.get("load_duration")),
+        prompt_eval_ms=_ns_to_ms(data.get("prompt_eval_duration")),
+        eval_ms=_ns_to_ms(data.get("eval_duration")),
+    )
 
-    async def _chat_stream(
-        self, client: httpx.AsyncClient, payload: dict
-    ) -> AsyncIterator[str]:
-        async with client.stream("POST", "/api/chat", json=payload) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if not line:
-                    continue
-                try:
-                    chunk = json.loads(line)
-                    token = chunk.get("message", {}).get("content", "")
-                    if token:
-                        yield token
-                    if chunk.get("done"):
-                        break
-                except json.JSONDecodeError:
-                    continue
+
+def _generate_parts(data: dict) -> tuple[str, str]:
+    return data.get("response", ""), data.get("thinking") or ""
+
+
+def _chat_parts(data: dict) -> tuple[str, str]:
+    message = data.get("message") or {}
+    return message.get("content", ""), message.get("thinking") or ""

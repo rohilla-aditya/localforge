@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import AsyncIterator
 
-from src.backends.base import Backend
+from src.backends.base import Backend, GenerationResult, GenerationStats, StreamChunk
 from src.models.schemas import ModelInfo
 
 logger = logging.getLogger(__name__)
@@ -53,8 +53,10 @@ class HuggingFaceBackend(Backend):
         temperature: float = 0.7,
         max_tokens: int = 512,
         system: str | None = None,
-    ) -> tuple[str, int, int]:
+        think: bool | None = None,  # no thinking mode; ignored
+    ) -> GenerationResult:
         import asyncio
+        import time
 
         pipe = self._get_pipeline(model)
         full_prompt = f"{system}\n\n{prompt}" if system else prompt
@@ -69,12 +71,19 @@ class HuggingFaceBackend(Backend):
             )
             return results[0]["generated_text"]
 
-        loop = asyncio.get_event_loop()
-        text = await loop.run_in_executor(None, _run)
-        # Approximate token counts
-        prompt_tokens = len(full_prompt.split())
-        completion_tokens = len(text.split())
-        return text, prompt_tokens, completion_tokens
+        start = time.perf_counter()
+        text = await asyncio.get_running_loop().run_in_executor(None, _run)
+        elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+        completion_tokens = len(pipe.tokenizer.encode(text, add_special_tokens=False))
+        return GenerationResult(
+            text=text,
+            stats=GenerationStats(
+                prompt_tokens=len(pipe.tokenizer.encode(full_prompt)),
+                completion_tokens=completion_tokens,
+                finish_reason="length" if completion_tokens >= max_tokens else "stop",
+                eval_ms=elapsed_ms,  # prefill + decode; the pipeline doesn't split them
+            ),
+        )
 
     async def stream(
         self,
@@ -83,12 +92,13 @@ class HuggingFaceBackend(Backend):
         temperature: float = 0.7,
         max_tokens: int = 512,
         system: str | None = None,
-    ) -> AsyncIterator[str]:
-        # HF doesn't have native async streaming — generate fully then yield
-        text, _, _ = await self.generate(prompt, model, temperature, max_tokens, system)
-        # Yield word by word to simulate streaming
-        for word in text.split(" "):
-            yield word + " "
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        # HF pipelines have no native async streaming — generate fully, then replay word by word.
+        result = await self.generate(prompt, model, temperature, max_tokens, system)
+        for word in result.text.split(" "):
+            yield StreamChunk(text=word + " ")
+        yield StreamChunk(stats=result.stats)
 
     async def embed(
         self,

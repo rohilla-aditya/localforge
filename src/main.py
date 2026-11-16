@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.engine.engine import InferenceEngine
 from src.db.logger import init_db
 from src.api import health, inference, apps
+from src.api.request_log import RequestLogMiddleware
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
 logger = logging.getLogger(__name__)
@@ -42,6 +43,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Outermost of our middleware: one requestlog row per generation request.
+app.add_middleware(RequestLogMiddleware)
 
 app.include_router(health.router)
 app.include_router(inference.router)

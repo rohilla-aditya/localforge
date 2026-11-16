@@ -26,6 +26,10 @@ class InferenceRequest(BaseModel):
     max_tokens: int = Field(default=4096, ge=1, le=32768)  # 4096 to accommodate thinking models like gemma4
     stream: bool = Field(default=False)
     system: Optional[str] = Field(default=None, description="Optional system prompt")
+    think: Optional[bool] = Field(
+        default=None,
+        description="Turn reasoning on/off for thinking models such as Gemma 4. Omit to use the model's default (on for Gemma 4).",
+    )
 
 
 class UsageInfo(BaseModel):
@@ -34,10 +38,21 @@ class UsageInfo(BaseModel):
     total_tokens: int
 
 
+class Timings(BaseModel):
+    """Backend-reported timings (Ollama). None when the backend doesn't report them."""
+    load_ms: Optional[float] = Field(default=None, description="Loading the model into memory (cold start)")
+    prompt_eval_ms: Optional[float] = Field(default=None, description="Processing the prompt (prefill)")
+    eval_ms: Optional[float] = Field(default=None, description="Generating output (decode)")
+    decode_tps: Optional[float] = Field(default=None, description="Output tokens per second")
+
+
 class InferenceResponse(BaseModel):
     text: str
+    thinking: Optional[str] = Field(default=None, description="The model's reasoning, for thinking models")
     model: str
     usage: UsageInfo
+    timings: Optional[Timings] = None
+    finish_reason: Optional[str] = Field(default=None, description="stop | length")
     latency_ms: float
     backend: str
 

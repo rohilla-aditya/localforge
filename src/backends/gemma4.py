@@ -10,6 +10,7 @@ from typing import AsyncIterator
 
 import psutil
 
+from src.backends.base import GenerationResult, StreamChunk
 from src.backends.ollama import OLLAMA_BASE_URL, OllamaBackend
 from src.models.schemas import Gemma4Variant, ModelInfo
 
@@ -82,46 +83,39 @@ class Gemma4Backend(OllamaBackend):
 
     # ── Overrides ────────────────────────────────────────────────────────────
 
+    def _chat_args(self, prompt, model, temperature, max_tokens, system, think) -> dict:
+        return dict(
+            messages=[{"role": "user", "content": prompt}],
+            model=model or self.variant.value,
+            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS),
+            system=system or self.system_prompt,
+            think=think,
+        )
+
     async def generate(
         self,
         prompt: str,
         model: str | None = None,
         temperature: float = GEMMA4_DEFAULTS["temperature"],
-        max_tokens: int = 4096,  # gemma4 is a thinking model; thinking phase alone can consume 350-500+ tokens
+        max_tokens: int = 4096,  # with thinking on, the thinking phase alone can use 350-700+ tokens
         system: str | None = None,
-    ) -> tuple[str, int, int]:
+        think: bool | None = None,
+    ) -> GenerationResult:
         """Generate via /api/chat — Gemma 4 follows instructions better through the chat API."""
-        options = {**GEMMA4_DEFAULTS, "temperature": temperature, "num_predict": max_tokens}
-        text = await self.chat(
-            messages=[{"role": "user", "content": prompt}],
-            model=model or self.variant.value,
-            options=options,
-            system=system or self.system_prompt,
-            stream=False,
-        )
-        prompt_tokens = len(prompt.split())
-        completion_tokens = len(str(text).split())
-        return str(text), prompt_tokens, completion_tokens
+        return await self.chat_generate(**self._chat_args(prompt, model, temperature, max_tokens, system, think))
 
     async def stream(
         self,
         prompt: str,
         model: str | None = None,
         temperature: float = GEMMA4_DEFAULTS["temperature"],
-        max_tokens: int = 4096,  # gemma4 is a thinking model; thinking phase alone can consume 350-500+ tokens
+        max_tokens: int = 4096,
         system: str | None = None,
-    ) -> AsyncIterator[str]:
-        """Stream via /api/chat — Gemma 4 follows instructions better through the chat API."""
-        options = {**GEMMA4_DEFAULTS, "temperature": temperature, "num_predict": max_tokens}
-        stream_iter = await self.chat(
-            messages=[{"role": "user", "content": prompt}],
-            model=model or self.variant.value,
-            options=options,
-            system=system or self.system_prompt,
-            stream=True,
-        )
-        async for token in stream_iter:
-            yield token
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        """Stream via /api/chat. Thinking arrives as separate chunks before the answer."""
+        async for chunk in self.chat_stream(**self._chat_args(prompt, model, temperature, max_tokens, system, think)):
+            yield chunk
 
     async def chat_indic(
         self,
@@ -131,13 +125,11 @@ class Gemma4Backend(OllamaBackend):
         max_tokens: int = 4096,  # gemma4 is a thinking model; thinking phase alone can consume 350-500+ tokens
     ) -> str:
         """Chat-style inference via /api/chat, with the Indic system prompt prepended."""
-        options = {**GEMMA4_DEFAULTS, "temperature": temperature, "num_predict": max_tokens}
-        return await super().chat(
+        return await self.chat(
             messages=messages,
             model=model or self.variant.value,
-            options=options,
+            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS),
             system=self.system_prompt if (not messages or messages[0].get("role") != "system") else None,
-            stream=False,
         )
 
     async def list_models(self) -> list[ModelInfo]:
@@ -151,7 +143,7 @@ class Gemma4Backend(OllamaBackend):
         prompt: str,
         model: str,
         max_tokens: int = 512,
-    ) -> tuple[str, int, int]:
+    ) -> GenerationResult:
         """Direct generate — bypasses Gemma4 defaults. Used for warmup and testing."""
         return await OllamaBackend.generate(
             self,

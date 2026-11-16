@@ -4,11 +4,12 @@ import time
 import logging
 from typing import AsyncIterator
 
-from src.backends.base import Backend
+from src.api.request_log import current_trace
+from src.backends.base import Backend, GenerationStats, StreamChunk
 from src.backends.ollama import OllamaBackend
 from src.backends.huggingface import HuggingFaceBackend
 from src.backends.gemma4 import Gemma4Backend
-from src.models.schemas import DEFAULT_MODEL, InferenceResponse, ModelInfo, UsageInfo
+from src.models.schemas import DEFAULT_MODEL, InferenceResponse, ModelInfo, Timings, UsageInfo
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +42,21 @@ class InferenceEngine:
         }
 
     def _resolve(self, model: str) -> tuple[Backend, str]:
-        """Return (backend, bare_model_name) for a model string."""
+        """Return (backend, model name as that backend knows it)."""
         for prefix, backend_name in PREFIX_MAP.items():
             if model.startswith(prefix):
-                return self.backends[backend_name], model
+                # Routing prefixes like "ollama/" are ours, not part of the backend's model
+                # name. "gemma4" is the exception: it is the start of the real name.
+                bare = model if backend_name == "gemma4" else model[len(prefix):]
+                return self.backends[backend_name], bare
         # Default to Gemma4 when no prefix given
         return self.backends["gemma4"], model
+
+    def _trace(self, model: str, backend: Backend):
+        trace = current_trace()
+        if trace is not None:
+            trace.resolved(model, self._backend_name(backend))
+        return trace
 
     async def warmup(self, model: str = DEFAULT_MODEL) -> None:
         """Pre-load a model into memory by sending a short probe prompt on startup."""
@@ -64,28 +74,42 @@ class InferenceEngine:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         system: str | None = None,
+        think: bool | None = None,
     ) -> InferenceResponse:
         backend, bare_model = self._resolve(model)
         backend_name = self._backend_name(backend)
+        trace = self._trace(model, backend)
 
         start = time.perf_counter()
-        text, prompt_tokens, completion_tokens = await backend.generate(
-            prompt=prompt,
-            model=bare_model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            system=system,
-        )
+        try:
+            result = await backend.generate(
+                prompt=prompt,
+                model=bare_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                system=system,
+                think=think,
+            )
+        except Exception as e:
+            if trace is not None:
+                trace.fail(e)
+            raise
         latency_ms = (time.perf_counter() - start) * 1000
+        if trace is not None:
+            trace.stats = result.stats
 
+        stats = result.stats
         return InferenceResponse(
-            text=text,
+            text=result.text,
+            thinking=result.thinking,
             model=model,
             usage=UsageInfo(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=prompt_tokens + completion_tokens,
+                prompt_tokens=stats.prompt_tokens,
+                completion_tokens=stats.completion_tokens,
+                total_tokens=stats.prompt_tokens + stats.completion_tokens,
             ),
+            timings=_timings(stats),
+            finish_reason=stats.finish_reason,
             latency_ms=round(latency_ms, 2),
             backend=backend_name,
         )
@@ -97,16 +121,31 @@ class InferenceEngine:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         system: str | None = None,
-    ) -> AsyncIterator[str]:
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
         backend, bare_model = self._resolve(model)
-        async for chunk in backend.stream(
-            prompt=prompt,
-            model=bare_model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            system=system,
-        ):
-            yield chunk
+        trace = self._trace(model, backend)
+        if trace is not None:
+            trace.stream = True
+        try:
+            async for chunk in backend.stream(
+                prompt=prompt,
+                model=bare_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                system=system,
+                think=think,
+            ):
+                if trace is not None:
+                    if chunk.text or chunk.thinking:
+                        trace.first_token()
+                    if chunk.stats is not None:
+                        trace.stats = chunk.stats
+                yield chunk
+        except Exception as e:
+            if trace is not None:
+                trace.fail(e)
+            raise
 
     async def embed(
         self,
@@ -114,7 +153,13 @@ class InferenceEngine:
         model: str,
     ) -> list[list[float]]:
         backend, bare_model = self._resolve(model)
-        return await backend.embed(texts=texts, model=bare_model)
+        trace = self._trace(model, backend)
+        try:
+            return await backend.embed(texts=texts, model=bare_model)
+        except Exception as e:
+            if trace is not None:
+                trace.fail(e)
+            raise
 
     async def list_all_models(self) -> list[ModelInfo]:
         all_models: list[ModelInfo] = []
@@ -149,3 +194,14 @@ class InferenceEngine:
             if b is backend:
                 return name
         return "unknown"
+
+
+def _timings(stats: GenerationStats) -> Timings | None:
+    if stats.load_ms is None and stats.prompt_eval_ms is None and stats.eval_ms is None:
+        return None
+    return Timings(
+        load_ms=stats.load_ms,
+        prompt_eval_ms=stats.prompt_eval_ms,
+        eval_ms=stats.eval_ms,
+        decode_tps=stats.decode_tps,
+    )

@@ -129,6 +129,23 @@ curl -X POST http://localhost:8000/v1/inference/stream \
   }'
 ```
 
+The stream sends `{"thinking": ...}` events (reasoning, for thinking models like Gemma 4),
+then `{"text": ...}` events, then a `{"done": true, ...}` event with token usage and timings,
+then `[DONE]`.
+
+### Thinking
+
+Gemma 4 reasons before answering by default, which takes most of the response time. Responses
+include the reasoning in a separate `thinking` field. Turn it off when you don't need it:
+
+```bash
+curl -X POST http://localhost:8000/v1/inference \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Say hi in 3 words", "think": false}'
+```
+
+`max_tokens` counts thinking tokens too, so keep it generous (the default is 4096) when thinking is on.
+
 ### Summarize text
 
 ```bash

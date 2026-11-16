@@ -34,6 +34,9 @@ class Summarizer:
             prompt=prompt,
             temperature=0.3,
             max_tokens=req.max_words * 2,
+            # The token budget above is sized for the summary alone. Gemma 4's thinking
+            # phase (~350-700 tokens) would consume it and return an empty summary.
+            think=False,
         )
         latency_ms = (time.perf_counter() - start) * 1000
 

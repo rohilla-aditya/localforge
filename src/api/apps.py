@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Request, HTTPException
+from fastapi import APIRouter, Request
 
 from src.models.schemas import (
     SummarizeRequest,
@@ -15,6 +15,7 @@ from src.models.schemas import (
 from src.apps.summarizer import Summarizer
 from src.apps.embeddings import EmbeddingApp
 from src.apps.code_assistant import CodeAssistant
+from src.api.inference import http_error
 
 router = APIRouter(prefix="/v1/apps", tags=["apps"])
 
@@ -25,10 +26,8 @@ async def summarize(body: SummarizeRequest, request: Request) -> SummarizeRespon
     app = Summarizer(engine)
     try:
         return await app.summarize(body)
-    except ConnectionError as e:
-        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise http_error(e) from e
 
 
 @router.post("/embeddings", response_model=EmbeddingResponse)
@@ -38,7 +37,7 @@ async def embeddings(body: EmbeddingRequest, request: Request) -> EmbeddingRespo
     try:
         return await app.embed(body)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise http_error(e) from e
 
 
 @router.post("/code", response_model=CodeAssistResponse)
@@ -49,10 +48,8 @@ async def code_assist(body: CodeAssistRequest, request: Request) -> CodeAssistRe
     start = time.perf_counter()
     try:
         result = await handler(body.code, model=body.model)
-    except ConnectionError as e:
-        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise http_error(e) from e
     return CodeAssistResponse(
         result=result,
         task=body.task,

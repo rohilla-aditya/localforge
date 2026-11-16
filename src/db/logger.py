@@ -30,7 +30,14 @@ class RequestLog(SQLModel, table=True):
     success: bool = Field(default=True)
     error: Optional[str] = Field(default=None)
     stream: bool = Field(default=False)
-    ttft_ms: Optional[float] = Field(default=None)  # time to first token (streaming only)
+    ttft_ms: Optional[float] = Field(default=None)  # time to first token, thinking included (streaming only)
+    endpoint: Optional[str] = Field(default=None)
+    status_code: Optional[int] = Field(default=None)
+    finish_reason: Optional[str] = Field(default=None)  # stop | length | cancelled | error
+    load_ms: Optional[float] = Field(default=None)  # model load into memory (cold start)
+    prompt_eval_ms: Optional[float] = Field(default=None)  # prefill
+    eval_ms: Optional[float] = Field(default=None)  # decode
+    decode_tps: Optional[float] = Field(default=None)  # completion tokens / decode seconds
 
 
 # Columns added after the table was first created. create_all() never alters an
@@ -38,6 +45,13 @@ class RequestLog(SQLModel, table=True):
 _ADDED_COLUMNS = {
     "stream": "BOOLEAN NOT NULL DEFAULT 0",
     "ttft_ms": "FLOAT",
+    "endpoint": "VARCHAR",
+    "status_code": "INTEGER",
+    "finish_reason": "VARCHAR",
+    "load_ms": "FLOAT",
+    "prompt_eval_ms": "FLOAT",
+    "eval_ms": "FLOAT",
+    "decode_tps": "FLOAT",
 }
 
 
@@ -63,6 +77,13 @@ async def log_request(
     error: str | None = None,
     stream: bool = False,
     ttft_ms: float | None = None,
+    endpoint: str | None = None,
+    status_code: int | None = None,
+    finish_reason: str | None = None,
+    load_ms: float | None = None,
+    prompt_eval_ms: float | None = None,
+    eval_ms: float | None = None,
+    decode_tps: float | None = None,
 ) -> None:
     """Write a single request record to the database."""
     record = RequestLog(
@@ -75,6 +96,13 @@ async def log_request(
         error=error,
         stream=stream,
         ttft_ms=ttft_ms,
+        endpoint=endpoint,
+        status_code=status_code,
+        finish_reason=finish_reason,
+        load_ms=load_ms,
+        prompt_eval_ms=prompt_eval_ms,
+        eval_ms=eval_ms,
+        decode_tps=decode_tps,
     )
     try:
         async with AsyncSessionLocal() as session:
