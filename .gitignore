@@ -55,7 +55,6 @@ htmlcov/
 
 # uv
 .uv/
-uv.lock
 
 # Claude Code (machine-local)
 .claude/settings.local.json

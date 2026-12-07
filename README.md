@@ -1,5 +1,7 @@
 # localforge
 
+[![tests](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml/badge.svg)](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml)
+
 A local-first inference server. One FastAPI service in front of the models on your own machine,
 including Ollama, HuggingFace Transformers and **Gemma 4** (the default). It gives them all one HTTP API and
 logs every request (tokens, latency, time to first token, tokens/sec) to SQLite.
@@ -252,7 +254,10 @@ uv venv && uv pip install -e ".[dev]"
 .venv/bin/python -m pytest -q        # tests use fake backends, no Ollama needed
 ```
 
-- Work on a branch and open a pull request against `main`.
+- Work on a branch and open a pull request against `main`. GitHub Actions runs the tests on
+  Python 3.11 and 3.13 for every pull request and every push to `main`.
+- After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`; CI fails if
+  the lockfile is out of date.
 - Architecture, the backend contract and design decisions are in [DESIGN.md](DESIGN.md).
 - To add a backend, subclass `Backend` in `src/backends/base.py` and register a prefix in
   `src/engine/engine.py`.
