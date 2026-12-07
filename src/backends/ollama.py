@@ -22,12 +22,43 @@ logger = logging.getLogger(__name__)
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 
 
+def parse_keep_alive(value: str | None) -> str | int | None:
+    """
+    How long Ollama keeps a model in memory after a request: a duration ("30m", "2h"), seconds
+    ("300"), -1 to keep it loaded forever, or 0 to unload right away. None = Ollama's default (5m).
+    """
+    if value is None or not value.strip():
+        return None
+    value = value.strip()
+    try:
+        return int(value)
+    except ValueError:
+        return value
+
+
+# Options that decide how Ollama loads a model, as opposed to how it samples. A request whose
+# load options differ from the loaded model's makes Ollama reload it (seconds), so every request,
+# and the preload, must send exactly these.
+LOAD_OPTIONS: dict = {
+    "num_gpu": 99,  # offload all layers to GPU (Metal on Apple Silicon)
+}
+
+# Same name and format as the Ollama server's own setting, sent with every request.
+OLLAMA_KEEP_ALIVE = parse_keep_alive(os.environ.get("OLLAMA_KEEP_ALIVE"))
+
+
 class OllamaBackend(Backend):
     """Ollama backend — calls the Ollama REST API at localhost:11434."""
 
-    def __init__(self, base_url: str = OLLAMA_BASE_URL, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        base_url: str = OLLAMA_BASE_URL,
+        timeout: float = 120.0,
+        keep_alive: str | int | None = OLLAMA_KEEP_ALIVE,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.keep_alive = keep_alive
         self._client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -62,19 +93,24 @@ class OllamaBackend(Backend):
             raise ModelNotFoundError(f"Model '{model}' is not available in Ollama: {message}")
         raise RuntimeError(f"Ollama returned HTTP {response.status_code}: {message}")
 
+    def _with_keep_alive(self, payload: dict) -> dict:
+        if self.keep_alive is not None:
+            return {**payload, "keep_alive": self.keep_alive}
+        return payload
+
     @staticmethod
     def _options(temperature: float, max_tokens: int, extra: dict | None = None) -> dict:
         return {
             **(extra or {}),
             "temperature": temperature,
             "num_predict": max_tokens,
-            "num_gpu": 99,  # offload all layers to GPU (Metal on Apple Silicon)
+            **LOAD_OPTIONS,
         }
 
     async def _complete(self, path: str, payload: dict, extract) -> GenerationResult:
         client = await self._get_client()
         try:
-            response = await client.post(path, json={**payload, "stream": False})
+            response = await client.post(path, json=self._with_keep_alive({**payload, "stream": False}))
         except httpx.ConnectError as e:
             raise self._connection_error(e) from e
         self._raise_for_status(response, payload["model"])
@@ -85,7 +121,7 @@ class OllamaBackend(Backend):
     async def _stream(self, path: str, payload: dict, extract) -> AsyncIterator[StreamChunk]:
         client = await self._get_client()
         try:
-            async with client.stream("POST", path, json={**payload, "stream": True}) as response:
+            async with client.stream("POST", path, json=self._with_keep_alive({**payload, "stream": True})) as response:
                 if not response.is_success:
                     await response.aread()
                     self._raise_for_status(response, payload["model"])
@@ -192,6 +228,45 @@ class OllamaBackend(Backend):
             return response.status_code == 200
         except Exception:
             return False
+
+    # ------------------------------------------------------------------
+    # Model residency: what's pulled, what's in memory, loading ahead of time
+    # ------------------------------------------------------------------
+
+    async def _get_json(self, path: str) -> dict:
+        client = await self._get_client()
+        try:
+            response = await client.get(path, timeout=5.0)
+        except httpx.HTTPError as e:
+            raise self._connection_error(e) from e
+        self._raise_for_status(response, "")
+        return response.json()
+
+    async def pulled_models(self) -> set[str]:
+        """Names of models downloaded into Ollama, e.g. {"gemma4:26b", "llama3.2:latest"}."""
+        data = await self._get_json("/api/tags")
+        return {m["name"] for m in data.get("models", [])}
+
+    async def loaded_models(self) -> dict[str, dict]:
+        """Models currently in memory: name → {"size", "size_vram", "expires_at"}."""
+        data = await self._get_json("/api/ps")
+        return {
+            m["name"]: {"size": m.get("size", 0), "size_vram": m.get("size_vram", 0), "expires_at": m.get("expires_at")}
+            for m in data.get("models", [])
+        }
+
+    async def load(self, model: str) -> None:
+        """
+        Load a model into memory without generating anything (and keep it for keep_alive).
+        Uses LOAD_OPTIONS so the first real request doesn't trigger a reload.
+        """
+        client = await self._get_client()
+        payload = {"model": model, "options": dict(LOAD_OPTIONS)}
+        try:
+            response = await client.post("/api/generate", json=self._with_keep_alive(payload))
+        except httpx.ConnectError as e:
+            raise self._connection_error(e) from e
+        self._raise_for_status(response, model)
 
     async def pull_model(self, model: str, insecure: bool = False) -> None:
         """Pull a model from the Ollama registry. Streams progress logs."""

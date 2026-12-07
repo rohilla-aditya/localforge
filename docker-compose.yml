@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   api:
     build: .
@@ -9,12 +7,21 @@ services:
       - OLLAMA_BASE_URL=http://ollama:11434
       - DEFAULT_MODEL=gemma4:26b
       - LOG_LEVEL=info
+      - OLLAMA_KEEP_ALIVE=30m          # keep models in memory between requests
+      - PRELOAD_MODELS=gemma4:26b      # load at startup; /readyz is 503 until it's in memory
     depends_on:
       ollama:
         condition: service_healthy
     volumes:
       - ./localforge.db:/app/localforge.db
     restart: unless-stopped
+    healthcheck:
+      # Healthy = ready to serve: Ollama up, default model pulled, preloaded models in memory.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
 
   ollama:
     image: ollama/ollama

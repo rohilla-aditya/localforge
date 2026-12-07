@@ -87,7 +87,8 @@ Central routing layer. All API handlers call into this.
 | `chat(model, messages, ...)` | Multi-turn chat → `GenerationResult` |
 | `chat_stream(model, messages, ...)` | Multi-turn chat as `StreamChunk`s |
 | `embed(...)` | Delegates to backend's `embed()` |
-| `warmup(model)` | Sends a 1-token probe at startup to pre-load model |
+| `preload(models)` | Loads models into Ollama's memory at startup; progress in `preload_status` |
+| `check_models(required)` | For `/readyz`: pulled / loaded / GPU share per model |
 | `list_all_models()` | Aggregates model lists from all backends |
 | `health_all()` | Returns per-backend health booleans |
 
@@ -136,7 +137,7 @@ error event inside a 200 stream.
 
 | Router | File | Endpoints |
 |--------|------|-----------|
-| Health | `health.py` | `GET /health`, `GET /v1/models` |
+| Health | `health.py` | `GET /health`, `GET /livez`, `GET /readyz`, `GET /v1/models` |
 | Inference | `inference.py` | `POST /v1/inference`, `POST /v1/inference/stream` |
 | OpenAI | `openai_compat.py` | `POST /v1/chat/completions` (schemas in `src/models/openai.py`) |
 | Apps | `apps.py` | `POST /v1/apps/summarize`, `POST /v1/apps/embeddings`, `POST /v1/apps/code` |
@@ -197,6 +198,8 @@ other migration tooling — destructive schema changes need a manual step.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/health` | Backend health + version |
+| GET | `/livez` | Liveness: process is up (no backend calls) |
+| GET | `/readyz` | Readiness: Ollama reachable, default model pulled, preloaded models in memory (200/503) |
 | GET | `/v1/models` | All available models across backends (`models`, plus OpenAI-style `object`/`data`) |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat completion, streaming or not |
 | POST | `/v1/inference` | Non-streaming completion |
@@ -308,8 +311,23 @@ Services:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama daemon URL (read by `OllamaBackend` and `Gemma4Backend`) |
-| `DEFAULT_MODEL` | `gemma4:26b` | Model used when none specified |
-| `LOG_LEVEL` | `info` | Uvicorn log level |
+| `DEFAULT_MODEL` | `gemma4:26b` | Model used when none specified (read in `schemas.py` at import) |
+| `OLLAMA_KEEP_ALIVE` | unset (Ollama's 5m) | Sent as `keep_alive` with every Ollama request and preload |
+| `PRELOAD_MODELS` | unset | Comma-separated models loaded in a background task at startup |
+| `LOG_LEVEL` | `info` | Root log level; invalid values fall back to `info` |
+
+### Readiness and model residency
+
+`/livez` answers without touching anything. `/readyz` asks each Ollama server once for
+`/api/tags` (pulled) and `/api/ps` (in memory, `size_vram`). It's ready when Ollama answers, the
+default model is pulled, and every `PRELOAD_MODELS` entry is in memory. Untagged names are matched
+as `:latest`, and HuggingFace models are reported as not checked.
+
+Preloading posts `/api/generate` with only `model`, `options` and `keep_alive`, which loads the
+model without generating anything. The options must be `LOAD_OPTIONS` (`ollama.py`), the same
+load-affecting options every request sends. Ollama reloads a model whose load options differ from
+the request's: measured, a preload without `num_gpu` made the first request reload for 2.9 s, against
+0.1 s when they matched. Sampling options (temperature, top_k, ...) don't cause reloads.
 
 ---
 
@@ -336,9 +354,10 @@ The `Gemma4Backend` auto-selects based on `psutil.virtual_memory()` at startup.
 
 ## Known Issues / TODOs
 
-- `DEFAULT_MODEL` and `LOG_LEVEL` env vars are set in docker-compose but not read by the code
 - Default `gemma4:26b` (~16 GB) on a 24 GB machine swaps heavily. `_select_variant()` picks 26b
-  for anything over 16 GB RAM, and `DEFAULT_MODEL` is hardcoded to 26b
+  for anything over 16 GB RAM; set `DEFAULT_MODEL=gemma4:12b` on such machines
+- `LOAD_OPTIONS` forces `num_gpu: 99` (every layer on the GPU). On a machine whose GPU memory
+  can't hold the model, Ollama's own automatic split might do better; worth measuring
 - The timings quoted in this document came from a dev machine whose Ollama turned out to be an
   x86_64 build running under Rosetta, CPU only. Re-measure on a native arm64 Ollama with Metal
 - `/v1/chat/completions` has no tool calling, image input, JSON mode or `n` > 1 (all rejected with 400)

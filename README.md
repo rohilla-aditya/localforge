@@ -91,6 +91,8 @@ or a smaller model instead.
 | POST | `/v1/apps/embeddings` | Text embeddings (needs the `ml` extra) |
 | GET | `/v1/models` | List models across all backends (also in OpenAI's format) |
 | GET | `/health` | Backend health |
+| GET | `/livez` | Is the server process up? (never touches a backend) |
+| GET | `/readyz` | Can it serve requests right now? 200 or 503 with details |
 
 ### From OpenAI SDKs and tools
 
@@ -276,14 +278,60 @@ Check these in order:
    This happens when Homebrew was installed from a Rosetta terminal (it lives in `/usr/local` instead
    of `/opt/homebrew`). Install the Ollama app from [ollama.com](https://ollama.com/download), or
    native Homebrew, instead.
-2. **Is the model on the GPU?** `curl -s localhost:11434/api/ps` shows `size_vram` for each loaded
-   model. 0 means it's running on the CPU.
+2. **Is the model on the GPU?** `curl -s localhost:8000/readyz` shows `gpu_percent` for each loaded
+   model; 0 means it's running on the CPU. (`curl -s localhost:11434/api/ps` shows the raw
+   `size_vram`.)
 3. **Does the model fit in memory?** If the system is swapping, use a smaller model (see
    [Choosing a model](#choosing-a-model)).
 4. **Is it thinking?** Gemma 4 can spend hundreds of tokens reasoning first. Send `"think": false`
    when you don't need it.
+5. **Is it a cold start?** A large `load_ms` means the model was loaded for this request. See
+   [Keeping models loaded](#keeping-models-loaded).
 
 The request log's `load_ms`, `prompt_eval_ms` and `decode_tps` columns show where the time goes.
+
+## Keeping models loaded
+
+Loading a model into memory takes seconds, or more than a minute for big models on a slow disk.
+Ollama unloads a model after 5 minutes without requests, so the next request pays that again. Two
+settings avoid it:
+
+```bash
+# Keep models in memory for 30 minutes after their last request (-1 = until Ollama restarts)
+# and load these at startup, so the first request is fast too.
+OLLAMA_KEEP_ALIVE=30m PRELOAD_MODELS=gemma4:12b,ollama/qwen2.5:7b \
+  .venv/bin/python -m uvicorn src.main:app --port 8000
+```
+
+Preloading runs in the background, so the server accepts requests straight away. Watch `/readyz`
+to see when it's done:
+
+```bash
+curl -s localhost:8000/readyz | jq
+```
+
+```json
+{
+  "status": "ready",
+  "default_model": "gemma4:26b",
+  "checks": {
+    "ollama": {"ok": true},
+    "models": [
+      {"model": "gemma4:26b", "backend": "gemma4", "pulled": true, "loaded": false, "ok": true},
+      {"model": "ollama/qwen2.5:7b", "backend": "ollama", "pulled": true, "loaded": true,
+       "gpu_percent": 100, "expires_at": "2026-12-06T21:10:51-08:00", "preload": "loaded", "ok": true}
+    ]
+  }
+}
+```
+
+`/readyz` returns **200** only when Ollama is reachable, the default model is pulled, and every
+preloaded model is in memory. Otherwise it returns **503** with the failing check (`"preload":
+"loading"`, `"pulled": false`, or Ollama's connection error). Use it for container health checks
+and load balancers. `/livez` only says the process is running, so use that for restart decisions.
+
+Each model takes its full size in memory while loaded, so only keep loaded what fits (see
+[Choosing a model](#choosing-a-model)).
 
 ## Model routing
 
@@ -325,9 +373,12 @@ prompt_tokens, completion_tokens, latency_ms, ttft_ms, load_ms, prompt_eval_ms, 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Where Ollama is running |
+| `DEFAULT_MODEL` | `gemma4:26b` | Model used when a request doesn't name one. Any model name from [Model routing](#model-routing) |
+| `OLLAMA_KEEP_ALIVE` | Ollama's default, 5m | How long models stay in memory after a request: `30m`, `2h`, seconds, or `-1` for forever |
+| `PRELOAD_MODELS` | none | Comma-separated models to load at startup, e.g. `gemma4:12b,ollama/qwen2.5:7b` |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error` |
 
-`DEFAULT_MODEL` and `LOG_LEVEL` appear in `docker-compose.yml` but aren't read yet; the default model
-is set in `src/models/schemas.py`.
+On a 16–24 GB machine, `DEFAULT_MODEL=gemma4:12b` is a better default than 26b.
 
 ## Development
 
@@ -367,6 +418,6 @@ src/
 - [x] Stream Gemma 4 thinking; real token counts and timings; log every request
 - [x] OpenAI-compatible `POST /v1/chat/completions`
 - [ ] Tool calling and JSON mode on `/v1/chat/completions`
-- [ ] `/readyz` readiness check and keeping models loaded between requests
+- [x] `/readyz` readiness check and keeping models loaded between requests
+- [x] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment
 - [ ] API-key authentication
-- [ ] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment

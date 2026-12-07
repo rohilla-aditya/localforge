@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -12,8 +14,17 @@ from src.db.logger import init_db
 from src.api import health, inference, apps, openai_compat
 from src.api.request_log import RequestLogMiddleware
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
+_level = os.environ.get("LOG_LEVEL", "info").strip().upper()
+logging.basicConfig(
+    level=_level if _level in logging.getLevelNamesMapping() else logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+)
 logger = logging.getLogger(__name__)
+
+
+def preload_models() -> list[str]:
+    """PRELOAD_MODELS: comma-separated model names to load into memory at startup."""
+    return [m.strip() for m in os.environ.get("PRELOAD_MODELS", "").split(",") if m.strip()]
 
 
 @asynccontextmanager
@@ -24,9 +35,16 @@ async def lifespan(app: FastAPI):
     app.state.engine = engine
     await init_db()
     logger.info("Database initialised.")
+    # Load models in the background so the server accepts requests (and answers /readyz) meanwhile.
+    models = preload_models()
+    for model in models:
+        engine.preload_status[model] = "pending"
+    preload = asyncio.create_task(engine.preload(models)) if models else None
     yield
     # Shutdown
     logger.info("Shutting down localforge…")
+    if preload is not None:
+        preload.cancel()
     await engine.shutdown()
 
 

@@ -11,7 +11,7 @@ from typing import AsyncIterator
 import psutil
 
 from src.backends.base import GenerationResult, StreamChunk
-from src.backends.ollama import OLLAMA_BASE_URL, OllamaBackend
+from src.backends.ollama import OLLAMA_BASE_URL, OLLAMA_KEEP_ALIVE, OllamaBackend
 from src.models.schemas import Gemma4Variant, ModelInfo
 
 logger = logging.getLogger(__name__)
@@ -71,8 +71,9 @@ class Gemma4Backend(OllamaBackend):
         variant: Gemma4Variant | None = None,
         system_prompt: str = INDIC_SYSTEM_PROMPT,
         timeout: float = 180.0,
+        keep_alive: str | int | None = OLLAMA_KEEP_ALIVE,
     ) -> None:
-        super().__init__(base_url=base_url, timeout=timeout)
+        super().__init__(base_url=base_url, timeout=timeout, keep_alive=keep_alive)
         self.variant = variant or _select_variant()
         self.system_prompt = system_prompt
         logger.info("Gemma4Backend initialised — variant=%s", self.variant.value)
@@ -168,21 +169,6 @@ class Gemma4Backend(OllamaBackend):
         gemma4_ids = {v.value for v in Gemma4Variant}
         gemma4_models = [m for m in all_models if any(g in m.id for g in gemma4_ids)]
         return gemma4_models if gemma4_models else all_models
-
-    async def generate_raw(
-        self,
-        prompt: str,
-        model: str,
-        max_tokens: int = 512,
-    ) -> GenerationResult:
-        """Direct generate — bypasses Gemma4 defaults. Used for warmup and testing."""
-        return await OllamaBackend.generate(
-            self,
-            prompt=prompt,
-            model=model,
-            temperature=GEMMA4_DEFAULTS["temperature"],
-            max_tokens=max_tokens,
-        )
 
     async def pull(self) -> None:
         """Pull the selected Gemma 4 variant from the Ollama registry."""

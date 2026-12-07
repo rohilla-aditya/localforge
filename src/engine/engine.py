@@ -9,7 +9,7 @@ from src.backends.base import Backend, GenerationResult, GenerationStats, Stream
 from src.backends.ollama import OllamaBackend
 from src.backends.huggingface import HuggingFaceBackend
 from src.backends.gemma4 import Gemma4Backend
-from src.models.schemas import DEFAULT_MODEL, InferenceResponse, ModelInfo, Timings, UsageInfo
+from src.models.schemas import InferenceResponse, ModelInfo, Timings, UsageInfo
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ class InferenceEngine:
             "huggingface": HuggingFaceBackend(),
             "gemma4":      self._gemma4,
         }
+        self.preload_status: dict[str, str] = {}
 
     def _resolve(self, model: str) -> tuple[Backend, str]:
         """Return (backend, model name as that backend knows it)."""
@@ -58,14 +59,59 @@ class InferenceEngine:
             trace.resolved(model, self._backend_name(backend))
         return trace
 
-    async def warmup(self, model: str = DEFAULT_MODEL) -> None:
-        """Pre-load a model into memory by sending a short probe prompt on startup."""
-        logger.info("Warming up model '%s'…", model)
-        try:
-            await self.infer(model=model, prompt="Hello", temperature=0.0, max_tokens=1)
-            logger.info("Warmup complete for '%s'.", model)
-        except Exception as e:
-            logger.warning("Warmup failed for '%s' (Ollama may not be running yet): %s", model, e)
+    # ── Readiness ────────────────────────────────────────────────────────────
+
+    async def preload(self, models: list[str]) -> None:
+        """
+        Load models into memory ahead of the first request (run at startup, in the background).
+        Progress is kept in `preload_status` for /readyz: loading | loaded | failed: … | skipped: ….
+        """
+        for model in models:
+            backend, bare = self._resolve(model)
+            if not isinstance(backend, OllamaBackend):
+                self.preload_status[model] = "skipped: only Ollama models can be preloaded"
+                continue
+            self.preload_status[model] = "loading"
+            start = time.perf_counter()
+            try:
+                await backend.load(bare)
+            except Exception as e:
+                self.preload_status[model] = f"failed: {e}"
+                logger.warning("Preloading '%s' failed: %s", model, e)
+                continue
+            self.preload_status[model] = "loaded"
+            logger.info("Preloaded '%s' in %.1fs", model, time.perf_counter() - start)
+
+    async def check_models(self, required: dict[str, bool]) -> tuple[bool, list[dict]]:
+        """
+        For /readyz. `required` maps model name → whether it must already be in memory.
+        A model must always be pulled. Each Ollama server is asked once (/api/tags, /api/ps);
+        if one can't be reached, ConnectionError propagates.
+        """
+        cache: dict[str, tuple[set[str], dict[str, dict]]] = {}
+        checks, all_ok = [], True
+        for model, must_be_loaded in required.items():
+            backend, bare = self._resolve(model)
+            check: dict = {"model": model, "backend": self._backend_name(backend)}
+            if not isinstance(backend, OllamaBackend):
+                check.update(ok=True, checked=False)  # HF models load lazily in-process
+                checks.append(check)
+                continue
+            if backend.base_url not in cache:
+                cache[backend.base_url] = (await backend.pulled_models(), await backend.loaded_models())
+            pulled, loaded = cache[backend.base_url]
+            name = _with_tag(bare)
+            check.update(pulled=name in pulled, loaded=name in loaded)
+            if name in loaded:
+                info = loaded[name]
+                check["gpu_percent"] = round(100 * info["size_vram"] / info["size"]) if info["size"] else None
+                check["expires_at"] = info["expires_at"]
+            if model in self.preload_status:
+                check["preload"] = self.preload_status[model]
+            check["ok"] = check["pulled"] and (check["loaded"] or not must_be_loaded)
+            all_ok = all_ok and check["ok"]
+            checks.append(check)
+        return all_ok, checks
 
     async def _traced_generate(self, model: str, call) -> tuple[GenerationResult, str, float]:
         """Run a non-streaming backend call, recording model/backend/stats/errors on the request trace."""
@@ -219,8 +265,9 @@ class InferenceEngine:
         return results
 
     async def shutdown(self) -> None:
-        ollama: OllamaBackend = self.backends["ollama"]  # type: ignore[assignment]
-        await ollama.close()
+        for backend in self.backends.values():
+            if isinstance(backend, OllamaBackend):  # Gemma4Backend too: it has its own HTTP client
+                await backend.close()
 
     def backend_name_for(self, model: str) -> str:
         """Name of the backend a model string routes to (e.g. 'gemma4', 'ollama')."""
@@ -232,6 +279,11 @@ class InferenceEngine:
             if b is backend:
                 return name
         return "unknown"
+
+
+def _with_tag(name: str) -> str:
+    """Ollama lists untagged models with ':latest' (llama3.2 → llama3.2:latest)."""
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
 
 
 def _timings(stats: GenerationStats) -> Timings | None:

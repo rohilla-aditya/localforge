@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from enum import Enum
 from typing import Any, Optional
 from pydantic import BaseModel, Field
@@ -13,7 +14,8 @@ class Gemma4Variant(str, Enum):
     B26 = "gemma4:26b"   # ~16 GB MoE — best quality (recommended)
 
 
-DEFAULT_MODEL = Gemma4Variant.B26.value
+# Used when a request doesn't name a model. Any localforge model name works.
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "").strip() or Gemma4Variant.B26.value
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────
