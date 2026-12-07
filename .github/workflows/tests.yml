@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      # Tests use fake backends, so no Ollama and no "ml" extra (torch) are needed.
+      # --locked fails the build if uv.lock is out of date with pyproject.toml.
+      - run: uv sync --locked --extra dev
+      - run: uv run --locked --extra dev pytest -q
