@@ -34,7 +34,13 @@ class GenerationResult:
 
 @dataclass
 class StreamChunk:
-    """One streamed piece of output. The last chunk of a stream carries `stats`."""
+    """
+    One streamed piece of output. The last chunk of a stream carries `stats`.
+
+    A backend may yield one empty chunk as soon as it has accepted the request (before any
+    tokens). Consumers skip empty chunks; the chat route uses it to report errors such as a
+    missing model as a proper HTTP status instead of mid-stream.
+    """
 
     text: str = ""
     thinking: str = ""
@@ -78,6 +84,34 @@ class Backend(ABC):
         """
         ...
 
+    # ── Multi-turn chat ──────────────────────────────────────────────────────
+    # messages are {"role": "system" | "user" | "assistant", "content": str}.
+    # The defaults flatten the conversation into one prompt so every backend supports chat;
+    # backends with a native chat API (Ollama) override them.
+
+    async def chat_completion(
+        self,
+        messages: list[dict],
+        model: str,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> GenerationResult:
+        system, prompt = flatten_messages(messages)
+        return await self.generate(prompt, model, temperature, max_tokens, system, think)
+
+    async def chat_completion_stream(
+        self,
+        messages: list[dict],
+        model: str,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        system, prompt = flatten_messages(messages)
+        async for chunk in self.stream(prompt, model, temperature, max_tokens, system, think):
+            yield chunk
+
     @abstractmethod
     async def embed(
         self,
@@ -105,3 +139,16 @@ class Backend(ABC):
 
 class ModelNotFoundError(LookupError):
     """The backend does not have the requested model (e.g. not pulled into Ollama)."""
+
+
+def flatten_messages(messages: list[dict]) -> tuple[str | None, str]:
+    """
+    Turn a chat into (system prompt, single prompt) for backends without a chat API.
+    A lone user message is passed through as-is; longer conversations become a transcript.
+    """
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system") or None
+    turns = [m for m in messages if m["role"] != "system"]
+    if len(turns) == 1 and turns[0]["role"] == "user":
+        return system, turns[0]["content"]
+    lines = [f"{m['role'].capitalize()}: {m['content']}" for m in turns]
+    return system, "\n\n".join(lines) + "\n\nAssistant:"

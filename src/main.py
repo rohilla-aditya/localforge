@@ -4,11 +4,12 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.engine.engine import InferenceEngine
 from src.db.logger import init_db
-from src.api import health, inference, apps
+from src.api import health, inference, apps, openai_compat
 from src.api.request_log import RequestLogMiddleware
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
@@ -50,6 +51,10 @@ app.add_middleware(RequestLogMiddleware)
 app.include_router(health.router)
 app.include_router(inference.router)
 app.include_router(apps.router)
+app.include_router(openai_compat.router)
+
+app.add_exception_handler(openai_compat.OpenAIError, openai_compat.openai_error_handler)
+app.add_exception_handler(RequestValidationError, openai_compat.validation_error_handler)
 
 
 @app.get("/")

@@ -79,10 +79,21 @@ class ModelInfo(BaseModel):
     backend: str
     size: Optional[str] = None
     description: Optional[str] = None
+    # OpenAI model-object fields, so OpenAI clients can list models too.
+    object: str = "model"
+    created: int = 0
+    owned_by: str = "localforge"
 
 
 class ModelsResponse(BaseModel):
     models: list[ModelInfo]
+    # OpenAI list shape: same models under "data".
+    object: str = "list"
+    data: list[ModelInfo] = Field(default_factory=list)
+
+    def model_post_init(self, __context: Any) -> None:
+        if not self.data:
+            self.data = self.models
 
 
 class SummarizeRequest(BaseModel):

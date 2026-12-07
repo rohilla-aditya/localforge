@@ -117,6 +117,37 @@ class Gemma4Backend(OllamaBackend):
         async for chunk in self.chat_stream(**self._chat_args(prompt, model, temperature, max_tokens, system, think)):
             yield chunk
 
+    def _conversation_args(self, messages, model, temperature, max_tokens, think) -> dict:
+        has_system = any(m["role"] == "system" for m in messages)
+        return dict(
+            messages=messages,
+            model=model or self.variant.value,
+            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS),
+            system=None if has_system else self.system_prompt,  # the caller's system prompt wins
+            think=think,
+        )
+
+    async def chat_completion(
+        self,
+        messages: list[dict],
+        model: str | None = None,
+        temperature: float = GEMMA4_DEFAULTS["temperature"],
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> GenerationResult:
+        return await self.chat_generate(**self._conversation_args(messages, model, temperature, max_tokens, think))
+
+    async def chat_completion_stream(
+        self,
+        messages: list[dict],
+        model: str | None = None,
+        temperature: float = GEMMA4_DEFAULTS["temperature"],
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        async for chunk in self.chat_stream(**self._conversation_args(messages, model, temperature, max_tokens, think)):
+            yield chunk
+
     async def chat_indic(
         self,
         messages: list[dict],
