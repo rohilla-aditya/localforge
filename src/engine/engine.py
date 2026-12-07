@@ -5,7 +5,7 @@ import logging
 from typing import AsyncIterator
 
 from src.api.request_log import current_trace
-from src.backends.base import Backend, GenerationStats, StreamChunk
+from src.backends.base import Backend, GenerationResult, GenerationStats, StreamChunk
 from src.backends.ollama import OllamaBackend
 from src.backends.huggingface import HuggingFaceBackend
 from src.backends.gemma4 import Gemma4Backend
@@ -67,6 +67,41 @@ class InferenceEngine:
         except Exception as e:
             logger.warning("Warmup failed for '%s' (Ollama may not be running yet): %s", model, e)
 
+    async def _traced_generate(self, model: str, call) -> tuple[GenerationResult, str, float]:
+        """Run a non-streaming backend call, recording model/backend/stats/errors on the request trace."""
+        backend, bare_model = self._resolve(model)
+        trace = self._trace(model, backend)
+        start = time.perf_counter()
+        try:
+            result = await call(backend, bare_model)
+        except Exception as e:
+            if trace is not None:
+                trace.fail(e)
+            raise
+        if trace is not None:
+            trace.stats = result.stats
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return result, self._backend_name(backend), latency_ms
+
+    async def _traced_stream(self, model: str, call) -> AsyncIterator[StreamChunk]:
+        """Run a streaming backend call, recording time to first token, stats and errors on the trace."""
+        backend, bare_model = self._resolve(model)
+        trace = self._trace(model, backend)
+        if trace is not None:
+            trace.stream = True
+        try:
+            async for chunk in call(backend, bare_model):
+                if trace is not None:
+                    if chunk.text or chunk.thinking:
+                        trace.first_token()
+                    if chunk.stats is not None:
+                        trace.stats = chunk.stats
+                yield chunk
+        except Exception as e:
+            if trace is not None:
+                trace.fail(e)
+            raise
+
     async def infer(
         self,
         model: str,
@@ -76,28 +111,13 @@ class InferenceEngine:
         system: str | None = None,
         think: bool | None = None,
     ) -> InferenceResponse:
-        backend, bare_model = self._resolve(model)
-        backend_name = self._backend_name(backend)
-        trace = self._trace(model, backend)
-
-        start = time.perf_counter()
-        try:
-            result = await backend.generate(
-                prompt=prompt,
-                model=bare_model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                system=system,
-                think=think,
-            )
-        except Exception as e:
-            if trace is not None:
-                trace.fail(e)
-            raise
-        latency_ms = (time.perf_counter() - start) * 1000
-        if trace is not None:
-            trace.stats = result.stats
-
+        result, backend_name, latency_ms = await self._traced_generate(
+            model,
+            lambda backend, bare: backend.generate(
+                prompt=prompt, model=bare, temperature=temperature,
+                max_tokens=max_tokens, system=system, think=think,
+            ),
+        )
         stats = result.stats
         return InferenceResponse(
             text=result.text,
@@ -110,11 +130,11 @@ class InferenceEngine:
             ),
             timings=_timings(stats),
             finish_reason=stats.finish_reason,
-            latency_ms=round(latency_ms, 2),
+            latency_ms=latency_ms,
             backend=backend_name,
         )
 
-    async def stream(
+    def stream(
         self,
         model: str,
         prompt: str,
@@ -123,29 +143,45 @@ class InferenceEngine:
         system: str | None = None,
         think: bool | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        backend, bare_model = self._resolve(model)
-        trace = self._trace(model, backend)
-        if trace is not None:
-            trace.stream = True
-        try:
-            async for chunk in backend.stream(
-                prompt=prompt,
-                model=bare_model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                system=system,
-                think=think,
-            ):
-                if trace is not None:
-                    if chunk.text or chunk.thinking:
-                        trace.first_token()
-                    if chunk.stats is not None:
-                        trace.stats = chunk.stats
-                yield chunk
-        except Exception as e:
-            if trace is not None:
-                trace.fail(e)
-            raise
+        return self._traced_stream(
+            model,
+            lambda backend, bare: backend.stream(
+                prompt=prompt, model=bare, temperature=temperature,
+                max_tokens=max_tokens, system=system, think=think,
+            ),
+        )
+
+    async def chat(
+        self,
+        model: str,
+        messages: list[dict],
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> GenerationResult:
+        """Multi-turn chat. messages: [{"role": "system"|"user"|"assistant", "content": str}]."""
+        result, _, _ = await self._traced_generate(
+            model,
+            lambda backend, bare: backend.chat_completion(
+                messages=messages, model=bare, temperature=temperature, max_tokens=max_tokens, think=think,
+            ),
+        )
+        return result
+
+    def chat_stream(
+        self,
+        model: str,
+        messages: list[dict],
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        return self._traced_stream(
+            model,
+            lambda backend, bare: backend.chat_completion_stream(
+                messages=messages, model=bare, temperature=temperature, max_tokens=max_tokens, think=think,
+            ),
+        )
 
     async def embed(
         self,
@@ -163,10 +199,12 @@ class InferenceEngine:
 
     async def list_all_models(self) -> list[ModelInfo]:
         all_models: list[ModelInfo] = []
+        seen: set[str] = set()  # the Gemma 4 backend lists Ollama models the Ollama backend lists too
         for backend in self.backends.values():
             try:
                 models = await backend.list_models()
-                all_models.extend(models)
+                all_models.extend(m for m in models if m.id not in seen)
+                seen.update(m.id for m in models)
             except Exception as e:
                 logger.warning("Failed to list models from backend: %s", e)
         return all_models

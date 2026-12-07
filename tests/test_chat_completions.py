@@ -1,0 +1,364 @@
+"""POST /v1/chat/completions: OpenAI wire format, up-front errors, logging, backend chat plumbing."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from httpx import AsyncClient, ASGITransport
+from unittest.mock import AsyncMock, patch
+
+from src.main import app
+from src.api import request_log
+from src.backends.base import (
+    Backend,
+    GenerationResult,
+    GenerationStats,
+    ModelNotFoundError,
+    StreamChunk,
+    flatten_messages,
+)
+from src.backends.gemma4 import INDIC_SYSTEM_PROMPT, Gemma4Backend
+from src.backends.ollama import OllamaBackend
+from src.engine.engine import InferenceEngine
+from src.models.schemas import ModelInfo
+
+STATS = GenerationStats(prompt_tokens=12, completion_tokens=30, finish_reason="stop", eval_ms=1000.0)
+
+
+class ChatBackend(Backend):
+    """Fake backend with a native chat API. Behaves like Ollama: an empty 'accepted' chunk first."""
+
+    def __init__(self, fail: Exception | None = None, fail_midstream: Exception | None = None,
+                 stats: GenerationStats = STATS, hang: bool = False):
+        self.fail, self.fail_midstream, self.stats, self.hang = fail, fail_midstream, stats, hang
+        self.calls: list[dict] = []
+        self.stream_closed = False
+
+    async def chat_completion(self, messages, model, temperature=0.7, max_tokens=4096, think=None):
+        self.calls.append(dict(messages=messages, model=model, temperature=temperature, max_tokens=max_tokens, think=think))
+        if self.fail:
+            raise self.fail
+        return GenerationResult(text="Paris.", thinking="Capital of France.", stats=self.stats)
+
+    async def chat_completion_stream(self, messages, model, temperature=0.7, max_tokens=4096, think=None):
+        self.calls.append(dict(messages=messages, model=model, think=think))
+        try:
+            if self.fail:
+                raise self.fail
+            yield StreamChunk()  # accepted
+            yield StreamChunk(thinking="Capital of France.")
+            if self.hang:
+                await asyncio.sleep(30)
+            yield StreamChunk(text="Par")
+            if self.fail_midstream:
+                raise self.fail_midstream
+            yield StreamChunk(text="is.")
+            yield StreamChunk(stats=self.stats)
+        finally:
+            self.stream_closed = True
+
+    async def generate(self, *a, **k):
+        raise AssertionError("chat should not fall back to generate")
+
+    def stream(self, *a, **k):
+        raise AssertionError("chat should not fall back to stream")
+
+    async def embed(self, texts, model):
+        return []
+
+    async def list_models(self):
+        return [ModelInfo(id="ollama/gemma4:12b", backend="ollama")]
+
+    async def health_check(self):
+        return True
+
+
+def install(backend: Backend, name: str = "gemma4") -> None:
+    engine = InferenceEngine()
+    engine.backends[name] = backend
+    app.state.engine = engine
+
+
+@pytest.fixture
+def log_mock():
+    with patch.object(request_log, "log_request", new_callable=AsyncMock) as m:
+        yield m
+
+
+@pytest.fixture
+async def client():
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
+
+
+def sse(body: str) -> list:
+    return [l[6:] if l == "data: [DONE]" else json.loads(l[6:]) for l in body.splitlines() if l.startswith("data: ")]
+
+
+ASK = {"model": "gemma4:12b", "messages": [{"role": "user", "content": "Capital of France?"}]}
+
+
+# ── Responses ───────────────────────────────────────────────────────────────
+
+async def test_non_stream_matches_openai_shape(client, log_mock):
+    backend = ChatBackend()
+    install(backend)
+    r = await client.post("/v1/chat/completions", json=ASK)
+
+    assert r.status_code == 200
+    data = r.json()
+    assert data["object"] == "chat.completion" and data["id"].startswith("chatcmpl-")
+    assert data["model"] == "gemma4:12b" and isinstance(data["created"], int)
+    assert data["choices"] == [{
+        "index": 0,
+        "message": {"role": "assistant", "content": "Paris.", "reasoning_content": "Capital of France."},
+        "finish_reason": "stop",
+    }]
+    assert data["usage"] == {"prompt_tokens": 12, "completion_tokens": 30, "total_tokens": 42}
+    assert data["timings"]["decode_tps"] == 30.0
+
+    kw = log_mock.call_args.kwargs
+    assert kw["endpoint"] == "/v1/chat/completions" and kw["backend"] == "gemma4"
+    assert kw["success"] is True and kw["completion_tokens"] == 30 and kw["stream"] is False
+
+
+async def test_request_fields_are_translated(client, log_mock):
+    backend = ChatBackend()
+    install(backend)
+    await client.post("/v1/chat/completions", json={
+        "model": "gemma4:12b",
+        "messages": [
+            {"role": "developer", "content": "Be brief."},
+            {"role": "user", "content": [{"type": "text", "text": "Capital "}, {"type": "text", "text": "of France?"}]},
+            {"role": "assistant", "content": "Paris."},
+            {"role": "user", "content": "And Spain?"},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 100,
+        "max_completion_tokens": 200,
+        "reasoning_effort": "none",
+        "user": "ignored", "seed": 1, "top_p": 0.9,  # unknown/unused fields are accepted
+    })
+    call = backend.calls[0]
+    assert call["messages"] == [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "Capital of France?"},
+        {"role": "assistant", "content": "Paris."},
+        {"role": "user", "content": "And Spain?"},
+    ]
+    assert (call["temperature"], call["max_tokens"], call["think"]) == (0.2, 200, False)
+
+
+@pytest.mark.parametrize("extra, think", [({}, None), ({"reasoning_effort": "high"}, True),
+                                          ({"think": False, "reasoning_effort": "high"}, False)])
+async def test_think_mapping(client, log_mock, extra, think):
+    backend = ChatBackend()
+    install(backend)
+    await client.post("/v1/chat/completions", json={**ASK, **extra})
+    assert backend.calls[0]["think"] is think
+
+
+async def test_length_finish_reason(client, log_mock):
+    install(ChatBackend(stats=GenerationStats(completion_tokens=5, finish_reason="length")))
+    r = await client.post("/v1/chat/completions", json=ASK)
+    assert r.json()["choices"][0]["finish_reason"] == "length"
+
+
+async def test_stream_matches_openai_chunks(client, log_mock):
+    install(ChatBackend())
+    r = await client.post("/v1/chat/completions", json={**ASK, "stream": True, "stream_options": {"include_usage": True}})
+
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    events = sse(r.text)
+    assert events[-1] == "[DONE]"
+    chunks = events[:-1]
+    assert {c["id"] for c in chunks} == {chunks[0]["id"]}
+    assert all(c["object"] == "chat.completion.chunk" for c in chunks)
+    deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"]]
+    assert deltas[0] == {"role": "assistant", "content": ""}
+    assert deltas[1] == {"reasoning_content": "Capital of France."}
+    assert "".join(d.get("content", "") for d in deltas) == "Paris."
+    assert chunks[-2]["choices"][0] == {"index": 0, "delta": {}, "finish_reason": "stop"}
+    assert chunks[-1]["choices"] == [] and chunks[-1]["usage"]["total_tokens"] == 42
+
+    kw = log_mock.call_args.kwargs
+    assert kw["stream"] is True and kw["success"] is True and kw["ttft_ms"] is not None
+
+
+async def test_stream_without_include_usage_has_no_usage_chunk(client, log_mock):
+    install(ChatBackend())
+    r = await client.post("/v1/chat/completions", json={**ASK, "stream": True})
+    assert all(c["choices"] for c in sse(r.text)[:-1])
+
+
+# ── Errors are real HTTP statuses, decided before the stream starts ─────────
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_missing_model_is_404_even_when_streaming(client, log_mock, stream):
+    install(ChatBackend(fail=ModelNotFoundError("Model 'nope' is not available in Ollama")), "ollama")
+    r = await client.post("/v1/chat/completions", json={**ASK, "model": "ollama/nope", "stream": stream})
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "model_not_found" and r.json()["error"]["param"] == "model"
+    kw = log_mock.call_args.kwargs
+    assert kw["status_code"] == 404 and kw["finish_reason"] == "error" and kw["backend"] == "ollama"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_ollama_down_is_503(client, log_mock, stream):
+    install(ChatBackend(fail=ConnectionError("Cannot reach Ollama")))
+    r = await client.post("/v1/chat/completions", json={**ASK, "stream": stream})
+    assert r.status_code == 503
+    assert r.json()["error"] == {"message": "Cannot reach Ollama", "type": "server_error",
+                                 "param": None, "code": "backend_unavailable"}
+
+
+async def test_midstream_failure_is_reported_in_band(client, log_mock):
+    install(ChatBackend(fail_midstream=RuntimeError("Ollama error: out of memory")))
+    r = await client.post("/v1/chat/completions", json={**ASK, "stream": True})
+    assert r.status_code == 200
+    events = sse(r.text)
+    assert events[-2] == {"error": {"message": "Ollama error: out of memory", "type": "server_error",
+                                    "param": None, "code": None}}
+    assert events[-1] == "[DONE]"
+    kw = log_mock.call_args.kwargs
+    assert kw["finish_reason"] == "error" and "out of memory" in kw["error"]
+
+
+@pytest.mark.parametrize("body, param", [
+    ({"messages": []}, "messages"),
+    ({"model": "gemma4:12b"}, "messages"),
+    ({**ASK, "temperature": 5}, "temperature"),
+    ({"messages": [{"role": "robot", "content": "hi"}]}, "messages.0.role"),
+])
+async def test_invalid_requests_are_openai_400s(client, log_mock, body, param):
+    install(ChatBackend())
+    r = await client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "invalid_request_error" and err["param"] == param and err["message"]
+    assert log_mock.call_args.kwargs["error"] == err["message"]
+
+
+@pytest.mark.parametrize("extra, param", [
+    ({"n": 2}, "n"),
+    ({"tools": [{"type": "function", "function": {"name": "f"}}]}, "tools"),
+    ({"response_format": {"type": "json_object"}}, "response_format"),
+    ({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}, "messages.0.content"),
+    ({"messages": [{"role": "tool", "content": "42", "tool_call_id": "1"}]}, "messages.0.role"),
+])
+async def test_unsupported_features_are_rejected_not_ignored(client, log_mock, extra, param):
+    backend = ChatBackend()
+    install(backend)
+    r = await client.post("/v1/chat/completions", json={**ASK, **extra})
+    assert r.status_code == 400 and r.json()["error"]["param"] == param
+    assert backend.calls == []
+    kw = log_mock.call_args.kwargs
+    assert kw["model"] == "gemma4:12b" and kw["error"] == r.json()["error"]["message"]
+
+
+async def test_other_routes_keep_fastapi_validation_errors(client, log_mock):
+    install(ChatBackend())
+    r = await client.post("/v1/inference", json={})
+    assert r.status_code == 422 and "detail" in r.json()
+
+
+async def test_disconnect_stops_generation_and_is_logged(log_mock):
+    backend = ChatBackend(hang=True)
+    install(backend)
+    first_token_sent = asyncio.Event()
+    requests = iter([{"type": "http.request", "body": json.dumps({**ASK, "stream": True}).encode(), "more_body": False}])
+
+    async def receive():
+        try:
+            return next(requests)
+        except StopIteration:
+            await first_token_sent.wait()
+            return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and b"reasoning_content" in message.get("body", b""):
+            first_token_sent.set()
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions",
+        "root_path": "", "query_string": b"", "headers": [(b"content-type", b"application/json")],
+        "client": ("test", 1), "server": ("test", 80), "state": {},
+    }
+    await asyncio.wait_for(app(scope, receive, send), timeout=5)
+
+    assert log_mock.call_args.kwargs["finish_reason"] == "cancelled"
+    await asyncio.sleep(0)
+    assert backend.stream_closed
+
+
+async def test_models_list_is_openai_shaped_and_deduplicated(client):
+    engine = InferenceEngine()
+    engine.backends = {"ollama": ChatBackend(), "gemma4": ChatBackend()}
+    app.state.engine = engine
+    data = (await client.get("/v1/models")).json()
+    assert data["object"] == "list"
+    assert [m["id"] for m in data["data"]] == ["ollama/gemma4:12b"]
+    assert data["data"][0]["object"] == "model" and data["models"] == data["data"]
+
+
+# ── Backend chat plumbing ───────────────────────────────────────────────────
+
+def test_flatten_messages():
+    assert flatten_messages([{"role": "user", "content": "hi"}]) == (None, "hi")
+    system, prompt = flatten_messages([
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": "bye"},
+    ])
+    assert system == "Be brief."
+    assert prompt == "User: hi\n\nAssistant: hello\n\nUser: bye\n\nAssistant:"
+
+
+async def test_backends_without_chat_api_fall_back_to_generate():
+    class PromptOnly(ChatBackend):
+        async def generate(self, prompt, model, temperature=0.7, max_tokens=4096, system=None, think=None):
+            return GenerationResult(text=f"{system}|{prompt}", stats=STATS)
+
+    r = await Backend.chat_completion(PromptOnly(), [{"role": "system", "content": "S"}, {"role": "user", "content": "Q"}], "m")
+    assert r.text == "S|Q"
+
+
+def ollama_with(handler, cls=OllamaBackend):
+    b = cls(base_url="http://ollama.test")
+    b._client = httpx.AsyncClient(base_url="http://ollama.test", transport=httpx.MockTransport(handler))
+    return b
+
+
+@pytest.mark.parametrize("messages, expected_system", [
+    ([{"role": "user", "content": "hi"}], INDIC_SYSTEM_PROMPT),
+    ([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}], "Be brief."),
+])
+async def test_gemma4_chat_adds_default_system_prompt_only_when_missing(messages, expected_system):
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": "ok"}, "done": True})
+
+    await ollama_with(handler, Gemma4Backend).chat_completion(messages, "gemma4:12b", max_tokens=50, think=False)
+    sent = seen["messages"]
+    assert [m["content"] for m in sent if m["role"] == "system"] == [expected_system]
+    assert sent[-1] == {"role": "user", "content": "hi"}
+    assert seen["options"]["top_k"] == 64 and seen["options"]["num_predict"] == 50 and seen["think"] is False
+
+
+async def test_ollama_stream_signals_acceptance_before_tokens():
+    lines = [{"message": {"content": "Hi"}, "done": False}, {"message": {"content": ""}, "done": True, "eval_count": 1}]
+
+    def handler(request):
+        assert request.url.path == "/api/chat"
+        return httpx.Response(200, content="\n".join(json.dumps(l) for l in lines))
+
+    chunks = [c async for c in ollama_with(handler).chat_completion_stream([{"role": "user", "content": "hi"}], "qwen2.5:7b")]
+    assert chunks[0] == StreamChunk()
+    assert chunks[1].text == "Hi" and chunks[-1].stats.completion_tokens == 1

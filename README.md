@@ -12,6 +12,8 @@ No cloud, no API keys, no data leaving your machine.
 
 - **A private ChatGPT-style backend.** Point a chat UI, script or agent at `localhost:8000` and keep
   prompts and data on your machine (code under NDA, personal notes, customer data).
+- **A drop-in for tools that speak the OpenAI API.** The OpenAI SDKs, LangChain, LlamaIndex, Open WebUI,
+  editor plugins and most agent frameworks can use your local models by changing one base URL.
 - **Building AI features without paying per token.** Prototype summarization, code review or RAG
   against a local model, then swap the model name when you're ready.
 - **Comparing local models.** Every request records real token counts, load time, prompt-processing
@@ -81,13 +83,75 @@ or a smaller model instead.
 
 | Method | Path | What it does |
 |--------|------|--------------|
+| POST | `/v1/chat/completions` | OpenAI-compatible chat (multi-turn, streaming) |
 | POST | `/v1/inference` | Generate a full response |
 | POST | `/v1/inference/stream` | Stream a response as server-sent events |
 | POST | `/v1/apps/summarize` | Summarize text (prose or bullet points) |
 | POST | `/v1/apps/code` | Explain, review or complete code |
 | POST | `/v1/apps/embeddings` | Text embeddings (needs the `ml` extra) |
-| GET | `/v1/models` | List models across all backends |
+| GET | `/v1/models` | List models across all backends (also in OpenAI's format) |
 | GET | `/health` | Backend health |
+
+### From OpenAI SDKs and tools
+
+Point any OpenAI client at `http://localhost:8000/v1`. The API key can be any string; localforge
+doesn't check it.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+
+reply = client.chat.completions.create(
+    model="gemma4:12b",                      # any localforge model name, e.g. "ollama/qwen2.5:7b"
+    messages=[
+        {"role": "system", "content": "Answer in one short sentence."},
+        {"role": "user", "content": "What is the capital of Japan?"},
+    ],
+    reasoning_effort="none",                 # Gemma 4: skip thinking; omit to let it think
+)
+print(reply.choices[0].message.content)
+
+for chunk in client.chat.completions.create(
+    model="gemma4:12b", stream=True,
+    messages=[{"role": "user", "content": "Write a haiku about Rust."}],
+):
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
+```
+
+Or with curl:
+
+```bash
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "ollama/qwen2.5:7b",
+  "messages": [{"role": "user", "content": "Hello!"}]
+}' | jq -r '.choices[0].message.content'
+```
+
+For tools with a settings screen (Open WebUI, Continue, Cline and similar), choose "OpenAI-compatible"
+as the provider and enter `http://localhost:8000/v1` as the base URL.
+
+What's supported:
+
+- `messages` with `system`, `developer` (treated as system), `user` and `assistant` roles. Content is
+  a string or a list of text parts.
+- `temperature`, `max_tokens` / `max_completion_tokens`, `stream`, and
+  `stream_options: {"include_usage": true}`.
+- Thinking: `reasoning_effort: "none"` turns it off and any other value turns it on. You can also send
+  `"think": true/false` (in the Python SDK, `extra_body={"think": False}`). The reasoning comes back as
+  `message.reasoning_content`, or `delta.reasoning_content` when streaming.
+- Responses carry real `usage`, plus a `timings` object (load, prefill and decode times) that OpenAI
+  doesn't have.
+- Other fields OpenAI clients send (`user`, `seed`, `top_p`, ...) are accepted and ignored.
+
+Requests that need something localforge can't do yet are rejected with a 400 instead of being quietly
+answered wrong: `n` greater than 1, `tools`, `tool` messages, image content, and JSON
+`response_format`.
+
+Errors use OpenAI's format (`{"error": {"message", "type", "param", "code"}}`), so the SDKs raise
+their usual exceptions, such as `openai.NotFoundError` when the model isn't pulled. These checks happen
+before streaming starts, so a missing model is a 404 even with `stream: true`.
 
 ### Generate text
 
@@ -199,9 +263,27 @@ curl -s localhost:8000/v1/inference -H 'Content-Type: application/json' \
 | Status | When |
 |--------|------|
 | 404 | The model isn't pulled in Ollama (run `ollama pull <model>`) |
-| 422 | The request body is invalid |
+| 422 | The request body is invalid (400 on `/v1/chat/completions`, as in the OpenAI API) |
 | 503 | Ollama isn't running or can't be reached |
 | 500 | Anything else; the message comes from the backend |
+
+### Slow responses?
+
+Check these in order:
+
+1. **On an Apple Silicon Mac, is Ollama native?** `file $(which ollama)` should say `arm64`. If it says
+   `x86_64`, Ollama is running under Rosetta and can't use the GPU, which makes it around 10x slower.
+   This happens when Homebrew was installed from a Rosetta terminal (it lives in `/usr/local` instead
+   of `/opt/homebrew`). Install the Ollama app from [ollama.com](https://ollama.com/download), or
+   native Homebrew, instead.
+2. **Is the model on the GPU?** `curl -s localhost:11434/api/ps` shows `size_vram` for each loaded
+   model. 0 means it's running on the CPU.
+3. **Does the model fit in memory?** If the system is swapping, use a smaller model (see
+   [Choosing a model](#choosing-a-model)).
+4. **Is it thinking?** Gemma 4 can spend hundreds of tokens reasoning first. Send `"think": false`
+   when you don't need it.
+
+The request log's `load_ms`, `prompt_eval_ms` and `decode_tps` columns show where the time goes.
 
 ## Model routing
 
@@ -216,7 +298,7 @@ The model name picks the backend:
 
 ## Looking at the request log
 
-Every call to `/v1/inference*` and `/v1/apps/*` writes one row to `localforge.db`, whether it
+Every call to `/v1/chat/*`, `/v1/inference*` and `/v1/apps/*` writes one row to `localforge.db`, whether it
 succeeded, failed or was cancelled:
 
 ```bash
@@ -277,12 +359,14 @@ src/
 
 - No authentication. Run it on localhost or a trusted network only.
 - The default model, `gemma4:26b`, is too large for machines with less than ~32 GB of RAM.
-- Not OpenAI-API compatible yet, so OpenAI SDKs and tools can't point at it directly.
+- The OpenAI-compatible endpoint covers chat only: no tool calling, images, JSON mode or `n` > 1 yet,
+  and no `/v1/completions` or `/v1/embeddings`.
 
 ## Roadmap
 
 - [x] Stream Gemma 4 thinking; real token counts and timings; log every request
-- [ ] OpenAI-compatible `POST /v1/chat/completions`
+- [x] OpenAI-compatible `POST /v1/chat/completions`
+- [ ] Tool calling and JSON mode on `/v1/chat/completions`
 - [ ] `/readyz` readiness check and keeping models loaded between requests
 - [ ] API-key authentication
 - [ ] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment

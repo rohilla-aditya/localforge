@@ -24,7 +24,7 @@ from src.db.logger import log_request
 logger = logging.getLogger(__name__)
 
 # Paths that produce a log row. Health and model listing are excluded on purpose.
-LOGGED_PREFIXES = ("/v1/inference", "/v1/apps/")
+LOGGED_PREFIXES = ("/v1/inference", "/v1/apps/", "/v1/chat/")
 
 
 @dataclass

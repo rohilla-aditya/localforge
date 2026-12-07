@@ -89,6 +89,7 @@ class OllamaBackend(Backend):
                 if not response.is_success:
                     await response.aread()
                     self._raise_for_status(response, payload["model"])
+                yield StreamChunk()  # accepted: model exists, generation started (see StreamChunk)
                 async for line in response.aiter_lines():
                     if not line:
                         continue
@@ -263,6 +264,29 @@ class OllamaBackend(Backend):
         """Convenience wrapper: answer text only (thinking and stats dropped)."""
         result = await self.chat_generate(messages, model, options, system, think)
         return result.text
+
+    # Backend chat interface: native /api/chat instead of the flattened default.
+
+    async def chat_completion(
+        self,
+        messages: list[dict],
+        model: str,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> GenerationResult:
+        return await self.chat_generate(messages, model, self._options(temperature, max_tokens), None, think)
+
+    async def chat_completion_stream(
+        self,
+        messages: list[dict],
+        model: str,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        think: bool | None = None,
+    ) -> AsyncIterator[StreamChunk]:
+        async for chunk in self.chat_stream(messages, model, self._options(temperature, max_tokens), None, think):
+            yield chunk
 
 
 # ── Ollama response parsing ───────────────────────────────────────────────────
