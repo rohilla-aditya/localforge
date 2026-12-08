@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -8,9 +9,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.engine.engine import InferenceEngine
-from src.db.logger import init_db
+from src.db.logger import close_db, init_db
 from src.api import health, inference, apps, openai_compat
-from src.api.request_log import RequestLogMiddleware
+from src.api.request_log import RequestLogMiddleware, flush_pending_writes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
 logger = logging.getLogger(__name__)
@@ -28,19 +29,27 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Shutting down localforge…")
     await engine.shutdown()
+    await flush_pending_writes()
+    await close_db()
 
 
 app = FastAPI(
     title="localforge",
-    description="Local-first ML inference platform — Ollama + HuggingFace + ONNX",
+    description="Local-first ML inference platform — Ollama + HuggingFace",
     version="0.1.0",
     lifespan=lifespan,
 )
 
+_cors_origins_env = os.environ.get("CORS_ALLOW_ORIGINS")
+_cors_kwargs = (
+    {"allow_origins": [o.strip() for o in _cors_origins_env.split(",") if o.strip()]}
+    if _cors_origins_env
+    else {"allow_origin_regex": r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"}
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    **_cors_kwargs,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

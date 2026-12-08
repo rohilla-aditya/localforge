@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   api:
     build: .
@@ -7,13 +5,14 @@ services:
       - "8000:8000"
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
+      - DATABASE_URL=sqlite+aiosqlite:////app/data/localforge.db
       - DEFAULT_MODEL=gemma4:26b
       - LOG_LEVEL=info
     depends_on:
       ollama:
         condition: service_healthy
     volumes:
-      - ./localforge.db:/app/localforge.db
+      - ./data:/app/data
     restart: unless-stopped
 
   ollama:
@@ -24,7 +23,7 @@ services:
       - ollama_models:/root/.ollama
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:11434/"]
+      test: ["CMD", "ollama", "list"]
       interval: 10s
       timeout: 5s
       retries: 5

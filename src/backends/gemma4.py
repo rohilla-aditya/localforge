@@ -67,7 +67,7 @@ class Gemma4Backend(OllamaBackend):
 
     def __init__(
         self,
-        base_url: str = OLLAMA_BASE_URL,
+        base_url: str | None = None,
         variant: Gemma4Variant | None = None,
         system_prompt: str = INDIC_SYSTEM_PROMPT,
         timeout: float = 180.0,
@@ -83,13 +83,16 @@ class Gemma4Backend(OllamaBackend):
 
     # ── Overrides ────────────────────────────────────────────────────────────
 
-    def _chat_args(self, prompt, model, temperature, max_tokens, system, think) -> dict:
+    def _chat_args(
+        self, prompt, model, temperature, max_tokens, system, think, stop=None, response_format=None
+    ) -> dict:
         return dict(
             messages=[{"role": "user", "content": prompt}],
             model=model or self.variant.value,
-            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS),
+            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS, stop=stop),
             system=system or self.system_prompt,
             think=think,
+            response_format=response_format,
         )
 
     async def generate(
@@ -100,9 +103,13 @@ class Gemma4Backend(OllamaBackend):
         max_tokens: int = 4096,  # with thinking on, the thinking phase alone can use 350-700+ tokens
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> GenerationResult:
         """Generate via /api/chat — Gemma 4 follows instructions better through the chat API."""
-        return await self.chat_generate(**self._chat_args(prompt, model, temperature, max_tokens, system, think))
+        return await self.chat_generate(
+            **self._chat_args(prompt, model, temperature, max_tokens, system, think, stop, response_format)
+        )
 
     async def stream(
         self,
@@ -112,19 +119,27 @@ class Gemma4Backend(OllamaBackend):
         max_tokens: int = 4096,
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Stream via /api/chat. Thinking arrives as separate chunks before the answer."""
-        async for chunk in self.chat_stream(**self._chat_args(prompt, model, temperature, max_tokens, system, think)):
+        async for chunk in self.chat_stream(
+            **self._chat_args(prompt, model, temperature, max_tokens, system, think, stop, response_format)
+        ):
             yield chunk
 
-    def _conversation_args(self, messages, model, temperature, max_tokens, think) -> dict:
+    def _conversation_args(
+        self, messages, model, temperature, max_tokens, think, stop=None, response_format=None, tools=None
+    ) -> dict:
         has_system = any(m["role"] == "system" for m in messages)
         return dict(
             messages=messages,
             model=model or self.variant.value,
-            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS),
+            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS, stop=stop),
             system=None if has_system else self.system_prompt,  # the caller's system prompt wins
             think=think,
+            response_format=response_format,
+            tools=tools,
         )
 
     async def chat_completion(
@@ -134,8 +149,15 @@ class Gemma4Backend(OllamaBackend):
         temperature: float = GEMMA4_DEFAULTS["temperature"],
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> GenerationResult:
-        return await self.chat_generate(**self._conversation_args(messages, model, temperature, max_tokens, think))
+        return await self.chat_generate(
+            **self._conversation_args(
+                messages, model, temperature, max_tokens, think, stop, response_format, tools
+            )
+        )
 
     async def chat_completion_stream(
         self,
@@ -144,8 +166,15 @@ class Gemma4Backend(OllamaBackend):
         temperature: float = GEMMA4_DEFAULTS["temperature"],
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        async for chunk in self.chat_stream(**self._conversation_args(messages, model, temperature, max_tokens, think)):
+        async for chunk in self.chat_stream(
+            **self._conversation_args(
+                messages, model, temperature, max_tokens, think, stop, response_format, tools
+            )
+        ):
             yield chunk
 
     async def chat_indic(

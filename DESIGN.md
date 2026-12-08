@@ -138,7 +138,7 @@ error event inside a 200 stream.
 |--------|------|-----------|
 | Health | `health.py` | `GET /health`, `GET /v1/models` |
 | Inference | `inference.py` | `POST /v1/inference`, `POST /v1/inference/stream` |
-| OpenAI | `openai_compat.py` | `POST /v1/chat/completions` (schemas in `src/models/openai.py`) |
+| OpenAI | `openai_compat.py` | `POST /v1/chat/completions`, `POST /v1/embeddings` (schemas in `src/models/openai.py`) |
 | Apps | `apps.py` | `POST /v1/apps/summarize`, `POST /v1/apps/embeddings`, `POST /v1/apps/code` |
 
 ### `src/apps/` — High-Level App Layer
@@ -198,7 +198,8 @@ other migration tooling — destructive schema changes need a manual step.
 |--------|------|-------------|
 | GET | `/health` | Backend health + version |
 | GET | `/v1/models` | All available models across backends (`models`, plus OpenAI-style `object`/`data`) |
-| POST | `/v1/chat/completions` | OpenAI-compatible chat completion, streaming or not |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming, `stop`, JSON/schema mode, tool calling) |
+| POST | `/v1/embeddings` | OpenAI-compatible embeddings (Ollama `/api/embed` or HuggingFace) |
 | POST | `/v1/inference` | Non-streaming completion |
 | POST | `/v1/inference/stream` | SSE streaming completion |
 | POST | `/v1/apps/summarize` | Summarization (prompt-engineered) |
@@ -308,6 +309,8 @@ Services:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama daemon URL (read by `OllamaBackend` and `Gemma4Backend`) |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./localforge.db` | SQLite database connection URL (WAL mode enabled) |
+| `CORS_ALLOW_ORIGINS` | `localhost` / `127.0.0.1` | Comma-separated allowed CORS origins |
 | `DEFAULT_MODEL` | `gemma4:26b` | Model used when none specified |
 | `LOG_LEVEL` | `info` | Uvicorn log level |
 
@@ -341,5 +344,5 @@ The `Gemma4Backend` auto-selects based on `psutil.virtual_memory()` at startup.
   for anything over 16 GB RAM, and `DEFAULT_MODEL` is hardcoded to 26b
 - The timings quoted in this document came from a dev machine whose Ollama turned out to be an
   x86_64 build running under Rosetta, CPU only. Re-measure on a native arm64 Ollama with Metal
-- `/v1/chat/completions` has no tool calling, image input, JSON mode or `n` > 1 (all rejected with 400)
+- `/v1/chat/completions` does not support image inputs, `n` > 1, or `tool_choice` values other than `"auto"`/`"none"` (rejected with 400)
 - No authentication / API key layer

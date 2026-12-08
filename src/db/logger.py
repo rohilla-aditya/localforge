@@ -1,28 +1,41 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Optional
 
 from sqlmodel import SQLModel, Field, select
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 logger = logging.getLogger(__name__)
 
-DATABASE_URL = "sqlite+aiosqlite:///./localforge.db"
+DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite+aiosqlite:///./localforge.db")
 
 engine = create_async_engine(DATABASE_URL, echo=False)
-AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+
+def _configure_sqlite(dbapi_conn, _connection_record) -> None:
+    cursor = dbapi_conn.cursor()
+    try:
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+    finally:
+        cursor.close()
+
+
+if DATABASE_URL.startswith("sqlite"):
+    event.listen(engine.sync_engine, "connect", _configure_sqlite)
 
 
 class RequestLog(SQLModel, table=True):
     """Persists every inference request for observability."""
 
     id: Optional[int] = Field(default=None, primary_key=True)
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    model: str
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc), index=True)
+    model: str = Field(index=True)
     backend: str
     prompt_tokens: int = Field(default=0)
     completion_tokens: int = Field(default=0)
@@ -56,7 +69,7 @@ _ADDED_COLUMNS = {
 
 
 async def init_db() -> None:
-    """Create tables on startup and add any columns missing from older databases."""
+    """Create tables on startup and add any columns or indexes missing from older databases."""
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
         rows = await conn.execute(text("PRAGMA table_info(requestlog)"))
@@ -65,6 +78,13 @@ async def init_db() -> None:
             if name not in existing:
                 await conn.execute(text(f"ALTER TABLE requestlog ADD COLUMN {name} {ddl}"))
                 logger.info("Migrated requestlog: added column '%s'", name)
+        await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_requestlog_timestamp ON requestlog (timestamp)"))
+        await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_requestlog_model ON requestlog (model)"))
+
+
+async def close_db() -> None:
+    """Dispose the database connection pool cleanly on shutdown."""
+    await engine.dispose()
 
 
 async def log_request(

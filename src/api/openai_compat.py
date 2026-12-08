@@ -1,5 +1,5 @@
 """
-OpenAI-compatible Chat Completions: POST /v1/chat/completions.
+OpenAI-compatible endpoints: POST /v1/chat/completions and POST /v1/embeddings.
 
 Lets OpenAI SDKs and tools use localforge by changing only the base URL:
 
@@ -24,7 +24,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from src.api.request_log import current_trace
-from src.backends.base import GenerationStats, ModelNotFoundError, StreamChunk
+from src.backends.base import (
+    GenerationStats,
+    ModelNotFoundError,
+    StreamChunk,
+    UnsupportedFeatureError,
+)
 from src.engine.engine import _timings
 from src.models.openai import (
     AssistantMessage,
@@ -32,14 +37,20 @@ from src.models.openai import (
     ChatCompletionRequest,
     ChatMessage,
     Choice,
+    EmbeddingData,
+    EmbeddingUsage,
+    OpenAIEmbeddingRequest,
+    OpenAIEmbeddingResponse,
+    ToolCall,
     Usage,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["openai"])
 
-PREFIX = "/v1/chat/"
+OPENAI_PREFIXES = ("/v1/chat/", "/v1/embeddings")
 DEFAULT_MAX_TOKENS = 4096  # generous because thinking tokens count against it
+MAX_STOP_SEQUENCES = 4
 
 
 # ── Errors ──────────────────────────────────────────────────────────────────
@@ -57,11 +68,15 @@ class OpenAIError(Exception):
 
 
 def backend_error(e: Exception) -> OpenAIError:
+    if isinstance(e, UnsupportedFeatureError):
+        return OpenAIError(400, str(e), code="unsupported")
     if isinstance(e, ModelNotFoundError):
         return OpenAIError(404, str(e), param="model", code="model_not_found")
     if isinstance(e, ConnectionError):
         return OpenAIError(503, str(e), type="server_error", code="backend_unavailable")
-    logger.exception("Chat completion error")
+    if isinstance(e, TimeoutError):
+        return OpenAIError(504, str(e), type="server_error", code="backend_timeout")
+    logger.exception("OpenAI-compatible endpoint error")
     return OpenAIError(500, str(e), type="server_error")
 
 
@@ -77,8 +92,8 @@ async def openai_error_handler(request: Request, exc: OpenAIError) -> JSONRespon
 
 
 async def validation_error_handler(request: Request, exc: RequestValidationError):
-    """OpenAI-style 400 for chat routes; FastAPI's default 422 everywhere else."""
-    if not request.url.path.startswith(PREFIX):
+    """OpenAI-style 400 for OpenAI-compatible routes; FastAPI's default 422 everywhere else."""
+    if not request.url.path.startswith(OPENAI_PREFIXES):
         return await request_validation_exception_handler(request, exc)
     first = exc.errors()[0]
     loc = [str(p) for p in first.get("loc", ()) if p != "body"]
@@ -87,7 +102,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     return JSONResponse(OpenAIError(400, message, param=".".join(loc) or None).body(), status_code=400)
 
 
-# ── Request checks ──────────────────────────────────────────────────────────
+# ── Request checks & translation ────────────────────────────────────────────
 
 def _text(message: ChatMessage, index: int) -> str:
     if message.content is None:
@@ -106,20 +121,82 @@ def _text(message: ChatMessage, index: int) -> str:
 def _messages(body: ChatCompletionRequest) -> list[dict]:
     out = []
     for i, m in enumerate(body.messages):
-        if m.role == "tool":
-            raise OpenAIError(400, "Tool messages are not supported.", param=f"messages.{i}.role", code="unsupported")
         role = "system" if m.role == "developer" else m.role
-        out.append({"role": role, "content": _text(m, i)})
+        msg: dict = {"role": role, "content": _text(m, i)}
+        if role == "assistant" and m.tool_calls:
+            msg["tool_calls"] = [tc.model_dump() for tc in m.tool_calls]
+        if role == "tool":
+            if m.tool_call_id:
+                msg["tool_call_id"] = m.tool_call_id
+            if m.name:
+                msg["name"] = m.name
+        out.append(msg)
     return out
+
+
+def _stop(body: ChatCompletionRequest) -> list[str] | None:
+    if body.stop is None:
+        return None
+    stops = [body.stop] if isinstance(body.stop, str) else list(body.stop)
+    if len(stops) > MAX_STOP_SEQUENCES:
+        raise OpenAIError(400, f"At most {MAX_STOP_SEQUENCES} stop sequences are supported.",
+                          param="stop", code="invalid_value")
+    stops = [s for s in stops if s]
+    return stops or None
+
+
+def _response_format(body: ChatCompletionRequest) -> str | dict | None:
+    rf = body.response_format
+    if not rf:
+        return None
+    rf_type = rf.get("type", "text")
+    if rf_type == "text":
+        return None
+    if rf_type == "json_object":
+        return "json"
+    if rf_type == "json_schema":
+        js = rf.get("json_schema")
+        schema = js.get("schema") if isinstance(js, dict) else None
+        if not isinstance(schema, dict) or not schema:
+            raise OpenAIError(
+                400,
+                "response_format.json_schema.schema must be a non-empty JSON Schema object.",
+                param="response_format",
+                code="invalid_value",
+            )
+        return schema
+    raise OpenAIError(
+        400,
+        f"Response format '{rf_type}' is not supported; use 'text', 'json_object', or 'json_schema'.",
+        param="response_format",
+        code="unsupported",
+    )
+
+
+def _tools(body: ChatCompletionRequest) -> list[dict] | None:
+    if body.tool_choice is not None and body.tool_choice not in ("auto", "none"):
+        raise OpenAIError(
+            400,
+            "Only tool_choice 'auto' and 'none' are supported.",
+            param="tool_choice",
+            code="unsupported",
+        )
+    if body.tool_choice == "none" or not body.tools:
+        return None
+    for i, tool in enumerate(body.tools):
+        if not isinstance(tool, dict) or tool.get("type") != "function" or not isinstance(tool.get("function"), dict) or not tool["function"].get("name"):
+            raise OpenAIError(
+                400,
+                "Each tool must have type='function' and a function object with a 'name'.",
+                param=f"tools.{i}",
+                code="invalid_value",
+            )
+    return body.tools
 
 
 def _check_supported(body: ChatCompletionRequest) -> None:
     if body.n != 1:
         raise OpenAIError(400, "Only n=1 is supported.", param="n", code="unsupported")
-    if body.tools:
-        raise OpenAIError(400, "Tool calling is not supported yet.", param="tools", code="unsupported")
-    if body.response_format and body.response_format.get("type", "text") != "text":
-        raise OpenAIError(400, "Only the 'text' response format is supported.", param="response_format", code="unsupported")
 
 
 def _think(body: ChatCompletionRequest) -> bool | None:
@@ -130,7 +207,9 @@ def _think(body: ChatCompletionRequest) -> bool | None:
     return None
 
 
-def _finish_reason(stats: GenerationStats | None) -> str:
+def _finish_reason(stats: GenerationStats | None, has_tool_calls: bool = False) -> str:
+    if has_tool_calls or (stats is not None and stats.finish_reason == "tool_calls"):
+        return "tool_calls"
     return "length" if stats is not None and stats.finish_reason == "length" else "stop"
 
 
@@ -142,7 +221,7 @@ def _usage(stats: GenerationStats) -> Usage:
     )
 
 
-# ── Route ───────────────────────────────────────────────────────────────────
+# ── Chat Completions route ──────────────────────────────────────────────────
 
 @router.post("/chat/completions", response_model=ChatCompletion, response_model_exclude_none=True)
 async def chat_completions(body: ChatCompletionRequest, request: Request):
@@ -157,6 +236,9 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         temperature=0.7 if body.temperature is None else body.temperature,
         max_tokens=body.max_completion_tokens or body.max_tokens or DEFAULT_MAX_TOKENS,
         think=_think(body),
+        stop=_stop(body),
+        response_format=_response_format(body),
+        tools=_tools(body),
     )
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
@@ -167,13 +249,18 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         except Exception as e:
             raise backend_error(e) from e
         timings = _timings(result.stats)
+        parsed_tool_calls = [ToolCall(**tc) for tc in result.tool_calls] if result.tool_calls else None
         return ChatCompletion(
             id=completion_id,
             created=created,
             model=body.model,
             choices=[Choice(
-                message=AssistantMessage(content=result.text, reasoning_content=result.thinking),
-                finish_reason=_finish_reason(result.stats),
+                message=AssistantMessage(
+                    content=result.text,
+                    reasoning_content=result.thinking,
+                    tool_calls=parsed_tool_calls,
+                ),
+                finish_reason=_finish_reason(result.stats, has_tool_calls=bool(parsed_tool_calls)),
             )],
             usage=_usage(result.stats),
             timings=timings.model_dump() if timings else None,
@@ -187,7 +274,11 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     except StopAsyncIteration:
         first = StreamChunk()
     except Exception as e:
+        await chunks.aclose()
         raise backend_error(e) from e
+    except BaseException:
+        await chunks.aclose()
+        raise
 
     include_usage = bool(body.stream_options and body.stream_options.include_usage)
     events = _stream_events(chunks, first, completion_id, created, body.model, include_usage)
@@ -208,11 +299,27 @@ async def _stream_events(
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
         })
 
+    tool_call_index = 0
+    saw_tool_calls = False
+
     def deltas(chunk: StreamChunk):
+        nonlocal tool_call_index, saw_tool_calls
         if chunk.thinking:
             yield event({"reasoning_content": chunk.thinking})
         if chunk.text:
             yield event({"content": chunk.text})
+        if chunk.tool_calls:
+            saw_tool_calls = True
+            indexed = []
+            for tc in chunk.tool_calls:
+                indexed.append({
+                    "index": tool_call_index,
+                    "id": tc["id"],
+                    "type": tc.get("type", "function"),
+                    "function": tc["function"],
+                })
+                tool_call_index += 1
+            yield event({"tool_calls": indexed})
 
     stats = first.stats
     try:
@@ -234,10 +341,51 @@ async def _stream_events(
     finally:
         await chunks.aclose()  # stops generation in the backend if the client went away
 
-    yield event({}, _finish_reason(stats))
+    yield event({}, _finish_reason(stats, has_tool_calls=saw_tool_calls))
     if include_usage and stats is not None:
         yield _sse({
             "id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model,
             "choices": [], "usage": _usage(stats).model_dump(),
         })
     yield _sse("[DONE]")
+
+
+# ── Embeddings route ────────────────────────────────────────────────────────
+
+@router.post("/embeddings", response_model=OpenAIEmbeddingResponse)
+async def create_embeddings(body: OpenAIEmbeddingRequest, request: Request) -> OpenAIEmbeddingResponse:
+    engine = request.app.state.engine
+    routed_model = body.model
+    if not routed_model.startswith(("hf/", "huggingface/", "ollama/")):
+        routed_model = f"hf/{routed_model}"
+
+    trace = current_trace()
+    if trace is not None:
+        trace.resolved(body.model, engine.backend_name_for(routed_model))
+
+    if body.encoding_format != "float":
+        raise OpenAIError(
+            400,
+            "Only encoding_format='float' is supported.",
+            param="encoding_format",
+            code="unsupported",
+        )
+
+    texts = [body.input] if isinstance(body.input, str) else list(body.input)
+    if not texts:
+        raise OpenAIError(400, "input must contain at least one string.", param="input", code="invalid_value")
+
+    try:
+        vectors = await engine.embed(texts=texts, model=routed_model)
+    except Exception as e:
+        raise backend_error(e) from e
+
+    # Restore caller's model name on the trace (engine.embed sets the routed_model with hf/ prefix).
+    if trace is not None:
+        trace.model = body.model
+
+    return OpenAIEmbeddingResponse(
+        data=[EmbeddingData(index=i, embedding=vec) for i, vec in enumerate(vectors)],
+        model=body.model,
+        usage=EmbeddingUsage(),
+    )

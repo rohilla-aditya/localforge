@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 import logging
 from typing import AsyncIterator
@@ -92,7 +93,7 @@ class InferenceEngine:
         try:
             async for chunk in call(backend, bare_model):
                 if trace is not None:
-                    if chunk.text or chunk.thinking:
+                    if chunk.text or chunk.thinking or chunk.tool_calls:
                         trace.first_token()
                     if chunk.stats is not None:
                         trace.stats = chunk.stats
@@ -110,12 +111,15 @@ class InferenceEngine:
         max_tokens: int = 4096,
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> InferenceResponse:
+        extra = _optional_kwargs(stop=stop, response_format=response_format)
         result, backend_name, latency_ms = await self._traced_generate(
             model,
             lambda backend, bare: backend.generate(
                 prompt=prompt, model=bare, temperature=temperature,
-                max_tokens=max_tokens, system=system, think=think,
+                max_tokens=max_tokens, system=system, think=think, **extra,
             ),
         )
         stats = result.stats
@@ -142,12 +146,15 @@ class InferenceEngine:
         max_tokens: int = 4096,
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> AsyncIterator[StreamChunk]:
+        extra = _optional_kwargs(stop=stop, response_format=response_format)
         return self._traced_stream(
             model,
             lambda backend, bare: backend.stream(
                 prompt=prompt, model=bare, temperature=temperature,
-                max_tokens=max_tokens, system=system, think=think,
+                max_tokens=max_tokens, system=system, think=think, **extra,
             ),
         )
 
@@ -158,12 +165,17 @@ class InferenceEngine:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> GenerationResult:
-        """Multi-turn chat. messages: [{"role": "system"|"user"|"assistant", "content": str}]."""
+        """Multi-turn chat. messages: [{"role": "system"|"user"|"assistant"|"tool", "content": str, ...}]."""
+        extra = _optional_kwargs(stop=stop, response_format=response_format, tools=tools)
         result, _, _ = await self._traced_generate(
             model,
             lambda backend, bare: backend.chat_completion(
-                messages=messages, model=bare, temperature=temperature, max_tokens=max_tokens, think=think,
+                messages=messages, model=bare, temperature=temperature,
+                max_tokens=max_tokens, think=think, **extra,
             ),
         )
         return result
@@ -175,11 +187,16 @@ class InferenceEngine:
         temperature: float = 0.7,
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> AsyncIterator[StreamChunk]:
+        extra = _optional_kwargs(stop=stop, response_format=response_format, tools=tools)
         return self._traced_stream(
             model,
             lambda backend, bare: backend.chat_completion_stream(
-                messages=messages, model=bare, temperature=temperature, max_tokens=max_tokens, think=think,
+                messages=messages, model=bare, temperature=temperature,
+                max_tokens=max_tokens, think=think, **extra,
             ),
         )
 
@@ -210,17 +227,20 @@ class InferenceEngine:
         return all_models
 
     async def health_all(self) -> dict[str, bool]:
-        results = {}
-        for name, backend in self.backends.items():
+        names = list(self.backends.keys())
+
+        async def _check(backend: Backend) -> bool:
             try:
-                results[name] = await backend.health_check()
+                return await backend.health_check()
             except Exception:
-                results[name] = False
-        return results
+                return False
+
+        checks = await asyncio.gather(*(_check(self.backends[n]) for n in names))
+        return dict(zip(names, checks))
 
     async def shutdown(self) -> None:
-        ollama: OllamaBackend = self.backends["ollama"]  # type: ignore[assignment]
-        await ollama.close()
+        for backend in self.backends.values():
+            await backend.close()
 
     def backend_name_for(self, model: str) -> str:
         """Name of the backend a model string routes to (e.g. 'gemma4', 'ollama')."""
@@ -232,6 +252,10 @@ class InferenceEngine:
             if b is backend:
                 return name
         return "unknown"
+
+
+def _optional_kwargs(**kwargs) -> dict:
+    return {k: v for k, v in kwargs.items() if v is not None}
 
 
 def _timings(stats: GenerationStats) -> Timings | None:

@@ -83,7 +83,8 @@ or a smaller model instead.
 
 | Method | Path | What it does |
 |--------|------|--------------|
-| POST | `/v1/chat/completions` | OpenAI-compatible chat (multi-turn, streaming) |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat (multi-turn, streaming, JSON mode, tool calling) |
+| POST | `/v1/embeddings` | OpenAI-compatible text embeddings (Ollama or HuggingFace) |
 | POST | `/v1/inference` | Generate a full response |
 | POST | `/v1/inference/stream` | Stream a response as server-sent events |
 | POST | `/v1/apps/summarize` | Summarize text (prose or bullet points) |
@@ -134,10 +135,11 @@ as the provider and enter `http://localhost:8000/v1` as the base URL.
 
 What's supported:
 
-- `messages` with `system`, `developer` (treated as system), `user` and `assistant` roles. Content is
-  a string or a list of text parts.
-- `temperature`, `max_tokens` / `max_completion_tokens`, `stream`, and
-  `stream_options: {"include_usage": true}`.
+- `messages` with `system`, `developer` (treated as system), `user`, `assistant` (including `tool_calls`), and `tool` roles. Content is a string or a list of text parts.
+- `temperature`, `max_tokens` / `max_completion_tokens`, `stop` (up to 4 sequences), `stream`, and `stream_options: {"include_usage": true}`.
+- Structured outputs: `response_format: {"type": "json_object"}` and `{"type": "json_schema", "json_schema": {"schema": {...}}}` (on Ollama/Gemma 4 backends).
+- Tool / function calling: `tools`, `tool_choice` (`"auto"` or `"none"`), returning `tool_calls` (streaming and non-streaming) with `finish_reason: "tool_calls"`.
+- Embeddings: `POST /v1/embeddings` with `ollama/<model>` (via Ollama's batch `/api/embed`) or `sentence-transformers/<model>` / `hf/<model>`.
 - Thinking: `reasoning_effort: "none"` turns it off and any other value turns it on. You can also send
   `"think": true/false` (in the Python SDK, `extra_body={"think": False}`). The reasoning comes back as
   `message.reasoning_content`, or `delta.reasoning_content` when streaming.
@@ -146,8 +148,7 @@ What's supported:
 - Other fields OpenAI clients send (`user`, `seed`, `top_p`, ...) are accepted and ignored.
 
 Requests that need something localforge can't do yet are rejected with a 400 instead of being quietly
-answered wrong: `n` greater than 1, `tools`, `tool` messages, image content, and JSON
-`response_format`.
+answered wrong: `n` greater than 1, image content, `tool_choice` other than `"auto"`/`"none"`, and `base64` embedding encoding.
 
 Errors use OpenAI's format (`{"error": {"message", "type", "param", "code"}}`), so the SDKs raise
 their usual exceptions, such as `openai.NotFoundError` when the model isn't pulled. These checks happen
@@ -325,6 +326,8 @@ prompt_tokens, completion_tokens, latency_ms, ttft_ms, load_ms, prompt_eval_ms, 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Where Ollama is running |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./localforge.db` | SQLite database URL for request logs |
+| `CORS_ALLOW_ORIGINS` | `localhost` / `127.0.0.1` | Comma-separated allowed browser CORS origins |
 
 `DEFAULT_MODEL` and `LOG_LEVEL` appear in `docker-compose.yml` but aren't read yet; the default model
 is set in `src/models/schemas.py`.
@@ -359,14 +362,15 @@ src/
 
 - No authentication. Run it on localhost or a trusted network only.
 - The default model, `gemma4:26b`, is too large for machines with less than ~32 GB of RAM.
-- The OpenAI-compatible endpoint covers chat only: no tool calling, images, JSON mode or `n` > 1 yet,
-  and no `/v1/completions` or `/v1/embeddings`.
+- The OpenAI-compatible endpoints cover chat (including JSON mode and tool calling) and embeddings: no image inputs, `n` > 1, or legacy `/v1/completions` yet.
 
 ## Roadmap
 
 - [x] Stream Gemma 4 thinking; real token counts and timings; log every request
 - [x] OpenAI-compatible `POST /v1/chat/completions`
-- [ ] Tool calling and JSON mode on `/v1/chat/completions`
+- [x] Tool calling, `stop` sequences, JSON/schema mode, and `POST /v1/embeddings`
+- [ ] LLM-as-a-Judge local Arena (`POST /v1/arena/runs` + leaderboard)
+- [ ] Zero-build `/ui` observability dashboard & Arena frontend
 - [ ] `/readyz` readiness check and keeping models loaded between requests
 - [ ] API-key authentication
 - [ ] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment

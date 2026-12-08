@@ -6,7 +6,7 @@ import logging
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
 
-from src.backends.base import ModelNotFoundError
+from src.backends.base import ModelNotFoundError, UnsupportedFeatureError
 from src.models.schemas import InferenceRequest, InferenceResponse, UsageInfo
 
 logger = logging.getLogger(__name__)
@@ -17,10 +17,14 @@ router = APIRouter(prefix="/v1", tags=["inference"])
 
 def http_error(e: Exception) -> HTTPException:
     """Map backend failures to HTTP status codes. Shared by all generation routes."""
+    if isinstance(e, UnsupportedFeatureError):
+        return HTTPException(status_code=400, detail=str(e))
     if isinstance(e, ModelNotFoundError):
         return HTTPException(status_code=404, detail=str(e))
     if isinstance(e, ConnectionError):
         return HTTPException(status_code=503, detail=str(e))
+    if isinstance(e, TimeoutError):
+        return HTTPException(status_code=504, detail=str(e))
     logger.exception("Inference error")
     return HTTPException(status_code=500, detail=str(e))
 

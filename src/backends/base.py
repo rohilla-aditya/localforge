@@ -30,6 +30,7 @@ class GenerationResult:
     text: str
     stats: GenerationStats
     thinking: str | None = None
+    tool_calls: list[dict] | None = None
 
 
 @dataclass
@@ -44,6 +45,7 @@ class StreamChunk:
 
     text: str = ""
     thinking: str = ""
+    tool_calls: list[dict] | None = None
     stats: GenerationStats | None = None
 
 
@@ -59,6 +61,8 @@ class Backend(ABC):
         max_tokens: int = 4096,
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> GenerationResult:
         """
         Generate a completion for the given prompt.
@@ -77,6 +81,8 @@ class Backend(ABC):
         max_tokens: int = 4096,
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """
         Stream a completion. Yields text/thinking chunks as they are generated,
@@ -85,7 +91,7 @@ class Backend(ABC):
         ...
 
     # ── Multi-turn chat ──────────────────────────────────────────────────────
-    # messages are {"role": "system" | "user" | "assistant", "content": str}.
+    # messages are {"role": "system" | "user" | "assistant" | "tool", "content": str, ...}.
     # The defaults flatten the conversation into one prompt so every backend supports chat;
     # backends with a native chat API (Ollama) override them.
 
@@ -96,9 +102,17 @@ class Backend(ABC):
         temperature: float = 0.7,
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> GenerationResult:
+        if tools:
+            raise UnsupportedFeatureError("Tool calling is not supported by this backend.")
+        if response_format is not None:
+            raise UnsupportedFeatureError("Structured output / JSON mode is not supported by this backend.")
         system, prompt = flatten_messages(messages)
-        return await self.generate(prompt, model, temperature, max_tokens, system, think)
+        kwargs = {"stop": stop} if stop else {}
+        return await self.generate(prompt, model, temperature, max_tokens, system, think, **kwargs)
 
     async def chat_completion_stream(
         self,
@@ -107,9 +121,17 @@ class Backend(ABC):
         temperature: float = 0.7,
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> AsyncIterator[StreamChunk]:
+        if tools:
+            raise UnsupportedFeatureError("Tool calling is not supported by this backend.")
+        if response_format is not None:
+            raise UnsupportedFeatureError("Structured output / JSON mode is not supported by this backend.")
         system, prompt = flatten_messages(messages)
-        async for chunk in self.stream(prompt, model, temperature, max_tokens, system, think):
+        kwargs = {"stop": stop} if stop else {}
+        async for chunk in self.stream(prompt, model, temperature, max_tokens, system, think, **kwargs):
             yield chunk
 
     @abstractmethod
@@ -136,9 +158,16 @@ class Backend(ABC):
         """Return True if the backend is reachable and ready."""
         ...
 
+    async def close(self) -> None:
+        """Release any open network connections or resources on shutdown."""
+
 
 class ModelNotFoundError(LookupError):
     """The backend does not have the requested model (e.g. not pulled into Ollama)."""
+
+
+class UnsupportedFeatureError(ValueError):
+    """The backend does not support a requested feature (e.g. tools or JSON mode)."""
 
 
 def flatten_messages(messages: list[dict]) -> tuple[str | None, str]:

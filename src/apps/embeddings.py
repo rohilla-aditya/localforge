@@ -11,9 +11,9 @@ class EmbeddingApp:
     async def embed(self, req: EmbeddingRequest) -> EmbeddingResponse:
         texts = req.input if isinstance(req.input, list) else [req.input]
 
-        # HuggingFace backend handles sentence-transformers models
+        # Default bare names (e.g. sentence-transformers/*) to HuggingFace, but preserve explicit ollama/ routing
         model = req.model
-        if not model.startswith(("hf/", "huggingface/")):
+        if not model.startswith(("hf/", "huggingface/", "ollama/")):
             model = f"hf/{model}"
 
         embeddings = await self.engine.embed(texts=texts, model=model)

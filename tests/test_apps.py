@@ -68,3 +68,20 @@ async def test_code_assist_backend_unavailable(client, mock_engine):
     mock_engine.infer.side_effect = ConnectionError("Ollama not reachable")
     response = await client.post("/v1/apps/code", json={"code": "x = 1"})
     assert response.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_apps_embeddings_preserves_ollama_prefix(client, mock_engine):
+    mock_engine.embed = AsyncMock(return_value=[[0.1, 0.2, 0.3]])
+
+    r1 = await client.post("/v1/apps/embeddings", json={"model": "ollama/nomic-embed-text", "input": "hello"})
+    assert r1.status_code == 200
+    assert r1.json()["dimensions"] == 3
+    assert mock_engine.embed.call_args.kwargs == {"texts": ["hello"], "model": "ollama/nomic-embed-text"}
+
+    r2 = await client.post("/v1/apps/embeddings", json={"model": "sentence-transformers/all-MiniLM-L6-v2", "input": ["a"]})
+    assert r2.status_code == 200
+    assert mock_engine.embed.call_args.kwargs == {
+        "texts": ["a"],
+        "model": "hf/sentence-transformers/all-MiniLM-L6-v2",
+    }
