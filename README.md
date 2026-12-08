@@ -16,18 +16,36 @@ No cloud, no API keys, no data leaving your machine.
   editor plugins and most agent frameworks can use your local models by changing one base URL.
 - **Building AI features without paying per token.** Prototype summarization, code review or RAG
   against a local model, then swap the model name when you're ready.
-- **Comparing local models.** Every request records real token counts, load time, prompt-processing
-  time and decode speed, so you can measure `gemma4:12b` against `qwen2.5:7b` against `gemma4:26b`
-  on your own hardware instead of guessing.
+- **Comparing & evaluating local models.** Every request records real token counts, load time,
+  prompt-processing time and decode speed to SQLite, visualized at `/ui`. Use the built-in **LLM-as-a-Judge
+  Arena** to test multiple models on the same prompt blindly and plot quality vs. tokens/sec on your own hardware.
 - **Watching a model reason.** Gemma 4 thinks before it answers. localforge streams that reasoning
   separately from the answer, and can turn it off when you just want speed.
 - **Multilingual and Indic-language work.** Gemma 4 handles Hindi and other Indic languages, and the
   default system prompt asks it to answer in the language it was asked in.
-- **Embeddings for search and RAG.** Generate sentence embeddings locally with sentence-transformers.
+- **Embeddings for search and RAG.** Generate embeddings locally via `/v1/embeddings` (Ollama or sentence-transformers).
 - **Learning how inference serving works.** The code is small and readable: routing, streaming,
   backpressure on disconnect, metrics, migrations. See [DESIGN.md](DESIGN.md).
 
-## Quick start
+## Where localforge fits in the local LLM stack
+
+Local AI tools generally fall into two layers:
+
+- **Inference Runtimes** (*execute model weights on GPU/CPU*): **Ollama**, **llama.cpp**, **vLLM / SGLang**, **MLX-LM**
+- **Gateways, Control Planes & Frontends** (*sit in front of runtimes to unify APIs, add observability, evaluation, or UI*): **`localforge`**, **LiteLLM**, **LocalAI**, **Open WebUI**
+
+`localforge` is **not** a replacement for Ollama, `llama.cpp`, or vLLM — it sits in front of local runtimes (Ollama and HuggingFace today, extensible via `Backend` in `src/backends/base.py`) as a lightweight, zero-infra **local LLM workbench and control plane**:
+
+| Tool | Layer | Best used for |
+|------|-------|---------------|
+| **Ollama / llama.cpp / MLX-LM** | Inference runtime | Running GGUF / MLX weights fast on a laptop or workstation |
+| **vLLM / SGLang** | Inference runtime | High-concurrency production serving on NVIDIA/AMD GPU servers |
+| **LiteLLM** | Enterprise proxy | Multi-provider cloud + local routing, budgets, and RBAC (typically with Postgres + external tracing) |
+| **LocalAI** | All-in-one server | Multi-modal local OpenAI drop-in (text, image gen, audio/Whisper) |
+| **Open WebUI** | Consumer chat frontend | Full ChatGPT-style web app with user accounts, chat history, and document folders |
+| **`localforge`** | **Local gateway + eval workbench** | **Single-process OpenAI drop-in + zero-config SQLite latency/VRAM observability (`/ui`) + blind LLM-as-a-Judge Arena to benchmark open-source models on your own hardware** |
+
+## Quick start (Day 1 on macOS or Linux)
 
 You need macOS or Linux, [Ollama](https://ollama.com/), Python 3.11+ and [uv](https://github.com/astral-sh/uv).
 
@@ -35,26 +53,38 @@ You need macOS or Linux, [Ollama](https://ollama.com/), Python 3.11+ and [uv](ht
 git clone https://github.com/rohilla-aditya/localforge.git
 cd localforge
 
-# 1. Install Ollama and pull a Gemma 4 model sized for your RAM
-brew install ollama                 # Linux: curl -fsSL https://ollama.com/install.sh | sh
-bash scripts/setup_gemma4.sh        # or: ollama pull gemma4:12b
+# 1. Install localforge (and optional dev tools)
+uv sync --extra dev
+# add --extra ml for HuggingFace models and sentence-transformers embeddings (pulls torch, ~2 GB)
 
-# 2. Install dependencies
-uv venv && uv pip install -e ".[dev]"
-# add ".[dev,ml]" for HuggingFace models and embeddings (pulls in torch, ~2 GB)
+# 2. Check your hardware, native arm64/GPU setup, Ollama, and pulled models
+uv run localforge doctor
 
-# 3. Run the server
-.venv/bin/python -m uvicorn src.main:app --reload --port 8000
+# 3. Start the server and open the built-in /ui workbench
+uv run localforge serve --open
 ```
 
-Try it:
+Inside **http://localhost:8000/ui**, you can:
+- Click **⬇ Models** to pull hardware-recommended starter models (e.g. `gemma4:12b` + `ollama/qwen2.5:7b`) with live download progress — or run `bash scripts/setup_gemma4.sh` from the terminal.
+- Chat immediately in **Playground**, run blind multi-model comparisons in **LLM Arena**, inspect **Observability** latency/VRAM charts, or click **⚡ Connect** for copyable Python SDK, `curl`, Continue, Cline, and Open WebUI configs.
+
+Or test from the terminal (omitting `"model"` automatically picks the best pulled model for your RAM):
 
 ```bash
 curl -s localhost:8000/v1/inference -H 'Content-Type: application/json' \
   -d '{"prompt": "Explain KV-cache in one sentence.", "think": false}' | jq .text
 ```
 
-Interactive API docs are at http://localhost:8000/docs.
+Interactive API docs are at http://localhost:8000/docs, and the built-in **Playground, Observability & LLM Arena UI** is at http://localhost:8000/ui.
+
+### CLI commands
+
+| Command | What it does |
+|---------|--------------|
+| `localforge doctor` | Checks RAM, native Apple Silicon `arm64` vs. Rosetta, Ollama reachability, GPU VRAM offload, and pulled models (`--json` supported) |
+| `localforge serve [--port 8000] [--model ...] [--open]` | Starts localforge and optionally opens `/ui` in your browser |
+| `localforge stats [--hours 24]` | Prints per-model `tok/s`, TTFT, and latency table from SQLite |
+| `localforge models` | Lists pulled models and hardware-fit recommendations |
 
 ### With Docker Compose
 
@@ -75,21 +105,30 @@ Apple GPU. Prefer the local setup there.
 | `gemma4:26b` | ~16 GB | Best quality; wants 32 GB+ to run without swapping |
 | `ollama/<anything>` | varies | Any other model you've pulled, e.g. `ollama/qwen2.5:7b` |
 
-The request default is `gemma4:26b`. If responses are slow, check memory pressure first: on a
-24 GB Mac, 26b pushes the system into swap and runs at ~6–9 tokens/s. Pass `"model": "gemma4:12b"`
-or a smaller model instead.
+When `"model"` is omitted (or set to `"auto"`), localforge checks `DEFAULT_MODEL`, then picks the best already-pulled model for your RAM (preferring `gemma4:e4b` under 12 GB, `gemma4:12b` on 12–31 GB, and `gemma4:26b` on 32 GB+).
 
 ## Using the API
 
 | Method | Path | What it does |
 |--------|------|--------------|
-| POST | `/v1/chat/completions` | OpenAI-compatible chat (multi-turn, streaming) |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat (multi-turn, streaming, JSON mode, tool calling) |
+| POST | `/v1/embeddings` | OpenAI-compatible text embeddings (Ollama or HuggingFace) |
 | POST | `/v1/inference` | Generate a full response |
 | POST | `/v1/inference/stream` | Stream a response as server-sent events |
 | POST | `/v1/apps/summarize` | Summarize text (prose or bullet points) |
 | POST | `/v1/apps/code` | Explain, review or complete code |
 | POST | `/v1/apps/embeddings` | Text embeddings (needs the `ml` extra) |
+| POST | `/v1/arena/runs` | LLM-as-a-Judge Arena: run & blindly score multiple models |
+| POST | `/v1/arena/runs/stream` | Stream an Arena run live over SSE |
+| GET | `/v1/arena/leaderboard` | Persistent model quality & speed leaderboard across runs |
+| GET | `/v1/stats/summary` | Aggregated request KPIs, p50/p95 TTFT, and per-model latency breakdown |
+| GET | `/v1/stats/logs` | Paginated, filterable view of `requestlog` |
+| GET | `/v1/system` | Host RAM, backend health, and loaded Ollama models (RAM vs. VRAM) |
+| GET | `/ui` | Built-in zero-build Observability Dashboard, LLM Arena & Leaderboard UI |
 | GET | `/v1/models` | List models across all backends (also in OpenAI's format) |
+| GET | `/v1/models/recommended` | Hardware-tailored model recommendations with RAM-fit and pulled status |
+| POST | `/v1/models/pull` | Pull a model into Ollama with live SSE download progress |
+| POST | `/v1/models/unload` | Evict a loaded model from Ollama RAM/VRAM (`keep_alive: 0`) |
 | GET | `/health` | Backend health |
 
 ### From OpenAI SDKs and tools
@@ -134,10 +173,11 @@ as the provider and enter `http://localhost:8000/v1` as the base URL.
 
 What's supported:
 
-- `messages` with `system`, `developer` (treated as system), `user` and `assistant` roles. Content is
-  a string or a list of text parts.
-- `temperature`, `max_tokens` / `max_completion_tokens`, `stream`, and
-  `stream_options: {"include_usage": true}`.
+- `messages` with `system`, `developer` (treated as system), `user`, `assistant` (including `tool_calls`), and `tool` roles. Content is a string or a list of text parts.
+- `temperature`, `max_tokens` / `max_completion_tokens`, `stop` (up to 4 sequences), `stream`, and `stream_options: {"include_usage": true}`.
+- Structured outputs: `response_format: {"type": "json_object"}` and `{"type": "json_schema", "json_schema": {"schema": {...}}}` (on Ollama/Gemma 4 backends).
+- Tool / function calling: `tools`, `tool_choice` (`"auto"` or `"none"`), returning `tool_calls` (streaming and non-streaming) with `finish_reason: "tool_calls"`.
+- Embeddings: `POST /v1/embeddings` with `ollama/<model>` (via Ollama's batch `/api/embed`) or `sentence-transformers/<model>` / `hf/<model>`.
 - Thinking: `reasoning_effort: "none"` turns it off and any other value turns it on. You can also send
   `"think": true/false` (in the Python SDK, `extra_body={"think": False}`). The reasoning comes back as
   `message.reasoning_content`, or `delta.reasoning_content` when streaming.
@@ -146,8 +186,7 @@ What's supported:
 - Other fields OpenAI clients send (`user`, `seed`, `top_p`, ...) are accepted and ignored.
 
 Requests that need something localforge can't do yet are rejected with a 400 instead of being quietly
-answered wrong: `n` greater than 1, `tools`, `tool` messages, image content, and JSON
-`response_format`.
+answered wrong: `n` greater than 1, image content, `tool_choice` other than `"auto"`/`"none"`, and `base64` embedding encoding.
 
 Errors use OpenAI's format (`{"error": {"message", "type", "param", "code"}}`), so the SDKs raise
 their usual exceptions, such as `openai.NotFoundError` when the model isn't pulled. These checks happen
@@ -251,6 +290,20 @@ curl -s localhost:8000/v1/apps/embeddings -H 'Content-Type: application/json' -d
 }'
 ```
 
+### LLM-as-a-Judge Arena
+
+Evaluate multiple local models on the same prompt and let a stronger local judge model score and rank them blindly (candidate names are hidden as `Candidate A`, `B`, ... in randomized order):
+
+```bash
+curl -s localhost:8000/v1/arena/runs -H 'Content-Type: application/json' -d '{
+  "prompt": "Explain KV-cache in two sentences.",
+  "candidates": ["gemma4:e4b", "gemma4:12b", "ollama/qwen2.5:7b"],
+  "judge_model": "gemma4:26b"
+}' | jq '{winner: .winner_model, summary: .judge_summary, ranking: [.candidates[] | {model, rank, overall_score, tps: .timings.decode_tps}]}'
+```
+
+Stream candidate generation and judging live with `POST /v1/arena/runs/stream`, inspect past runs via `GET /v1/arena/runs`, and query the aggregated quality + speed leaderboard at `GET /v1/arena/leaderboard`.
+
 ### Multilingual
 
 ```bash
@@ -267,23 +320,57 @@ curl -s localhost:8000/v1/inference -H 'Content-Type: application/json' \
 | 503 | Ollama isn't running or can't be reached |
 | 500 | Anything else; the message comes from the backend |
 
+## How local inference works: Load, Prefill & Decode
+
+Every local LLM request goes through three distinct phases — the exact three segments shown in `/ui`'s **Observability** tab and stored in `localforge.db`:
+
+![How local LLM inference works: Load, Prefill, and Decode](docs/assets/inference_lifecycle.svg)
+
+```mermaid
+flowchart LR
+    Req["Prompt + History"] --> Load["1. Load<br/>(load_ms)<br/>SSD → RAM/VRAM"]
+    Load --> Prefill["2. Prefill<br/>(prompt_eval_ms)<br/>All N prompt tokens in parallel"]
+    Prefill --> KV[("KV-Cache<br/>(Keys & Values)")]
+    Prefill -- "Token #1 → TTFT" --> Decode["3. Decode Loop<br/>(eval_ms · decode_tps)<br/>1 token at a time"]
+    KV -. "Reused each step" .-> Decode
+    Decode --> Log[("SQLite + /ui")]
+```
+
+1. **Load (`load_ms`, amber)** — Copies model weights from SSD into RAM/VRAM. Only happens on a cold start (after Ollama evicts an idle model). Warm requests skip Load (`~0 ms`).
+2. **Prefill (`prompt_eval_ms`, blue)** — Reads your entire prompt (system message + chat history + user message) **in parallel** in a single GPU matrix-matrix multiply (GEMM), builds the **KV-cache** (saved Key/Value vectors for every input token), and emits **token #1**.
+   - **TTFT (Time to First Token) ≈ `load_ms` + `prompt_eval_ms`.**
+   - **Bottleneck:** GPU **compute (FLOPS)** — fast on Metal/CUDA (hundreds to thousands of prompt tokens/sec).
+3. **Decode (`eval_ms` & `decode_tps`, green)** — Generates every remaining token **one by one** (autoregressively), reading the model's active weights plus the KV-cache on every step.
+   - **Bottleneck:** **Memory bandwidth (GB/s)**, not raw GPU compute:
+     ```text
+     max decode tok/s ≈ Memory Bandwidth (GB/s) ÷ Active Model Size (GB)
+     ```
+   - That's why a ~4.6 GB 7B model jumps from **~3.8 tok/s** on CPU/Rosetta (`0% GPU`) to **~39+ tok/s** on Apple M4 Pro Metal (`100% GPU`), and why MoE models like `gemma4:26b` (~3.8B *active* params per token) decode fast as long as all ~16 GB fits in RAM without swapping.
+
+### Reading your observability metrics
+
+| Metric | Phase | What a high / bad value means | How to fix it |
+|--------|-------|-------------------------------|---------------|
+| `load_ms` | Load | Cold start — model wasn't resident in VRAM yet | Send a second request (model stays warm for 5 min) or use a smaller model |
+| `prompt_eval_ms` | Prefill | Long prompt/chat history, or CPU-only prefill | Trim long context, or ensure `100% GPU` offload |
+| `ttft_ms` | Load + Prefill | Time until the client sees the very first token | Keep model warm + run on GPU |
+| `eval_ms` / `decode_tps` | Decode | Memory-bandwidth bound, swapping, CPU-only, or long thinking | Run `localforge doctor --fix`, pick a RAM-fit model, or set `"think": false` |
+
 ### Slow responses?
 
-Check these in order:
+Start with the built-in diagnostic (and auto-fixer):
 
-1. **On an Apple Silicon Mac, is Ollama native?** `file $(which ollama)` should say `arm64`. If it says
-   `x86_64`, Ollama is running under Rosetta and can't use the GPU, which makes it around 10x slower.
-   This happens when Homebrew was installed from a Rosetta terminal (it lives in `/usr/local` instead
-   of `/opt/homebrew`). Install the Ollama app from [ollama.com](https://ollama.com/download), or
-   native Homebrew, instead.
-2. **Is the model on the GPU?** `curl -s localhost:11434/api/ps` shows `size_vram` for each loaded
-   model. 0 means it's running on the CPU.
-3. **Does the model fit in memory?** If the system is swapping, use a smaller model (see
-   [Choosing a model](#choosing-a-model)).
-4. **Is it thinking?** Gemma 4 can spend hundreds of tokens reasoning first. Send `"think": false`
-   when you don't need it.
+```bash
+uv run localforge doctor          # checks RAM, Rosetta x86_64 vs native arm64, GPU VRAM%, and models
+uv run localforge doctor --fix    # automatically switches Rosetta Ollama to native arm64 Metal
+```
 
-The request log's `load_ms`, `prompt_eval_ms` and `decode_tps` columns show where the time goes.
+Or check manually:
+
+1. **Is Ollama running native `arm64` on Apple Silicon?** Even if `/usr/local/bin/ollama` is universal, an Intel Homebrew service (`/usr/local/Cellar/ollama/...`) runs under Rosetta at `0% GPU` (~10× slower). `localforge serve` and `localforge doctor --fix` detect and replace it automatically.
+2. **Is the model on the GPU?** Check the topbar pill in `/ui` (green `100% GPU` vs. amber `0% GPU`), or `curl -s localhost:11434/api/ps`.
+3. **Does the model fit in memory?** If the system is swapping, pick a smaller model in **⬇ Models** (see [Choosing a model](#choosing-a-model)).
+4. **Is it thinking?** Gemma 4 can spend hundreds of tokens reasoning during Decode before printing the final answer. Send `"think": false` (or toggle **Thinking: Off** in Playground) when you just want speed.
 
 ## Model routing
 
@@ -325,9 +412,10 @@ prompt_tokens, completion_tokens, latency_ms, ttft_ms, load_ms, prompt_eval_ms, 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Where Ollama is running |
-
-`DEFAULT_MODEL` and `LOG_LEVEL` appear in `docker-compose.yml` but aren't read yet; the default model
-is set in `src/models/schemas.py`.
+| `DEFAULT_MODEL` | `auto` (best pulled / RAM-fit) | Default model when `"model"` is omitted or `"auto"` |
+| `LOG_LEVEL` | `INFO` | Python/Uvicorn log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./localforge.db` | SQLite database URL for request logs & Arena runs |
+| `CORS_ALLOW_ORIGINS` | `localhost` / `127.0.0.1` | Comma-separated allowed browser CORS origins |
 
 ## Development
 
@@ -346,27 +434,31 @@ uv venv && uv pip install -e ".[dev]"
 
 ```
 src/
-├── api/          HTTP routes and the request-logging middleware
-├── apps/         Summarizer, code assistant, embeddings
+├── api/          HTTP routes, stats/system APIs, and request-logging middleware
+├── apps/         Summarizer, code assistant, embeddings, LLM-as-a-Judge Arena
 ├── backends/     Ollama, Gemma 4 and HuggingFace adapters
-├── db/           SQLite request log
+├── db/           SQLite request log and Arena persistence
 ├── engine/       Model routing
 ├── models/       Request and response schemas
+├── ui/           Zero-build Observability & Arena web app (/ui)
 └── main.py       App entry point
 ```
 
 ## Limitations
 
 - No authentication. Run it on localhost or a trusted network only.
-- The default model, `gemma4:26b`, is too large for machines with less than ~32 GB of RAM.
-- The OpenAI-compatible endpoint covers chat only: no tool calling, images, JSON mode or `n` > 1 yet,
-  and no `/v1/completions` or `/v1/embeddings`.
+- The OpenAI-compatible endpoints cover chat (including JSON mode and tool calling) and embeddings: no image inputs, `n` > 1, or legacy `/v1/completions` yet.
 
 ## Roadmap
 
 - [x] Stream Gemma 4 thinking; real token counts and timings; log every request
 - [x] OpenAI-compatible `POST /v1/chat/completions`
-- [ ] Tool calling and JSON mode on `/v1/chat/completions`
-- [ ] `/readyz` readiness check and keeping models loaded between requests
+- [x] Tool calling, `stop` sequences, JSON/schema mode, and `POST /v1/embeddings`
+- [x] LLM-as-a-Judge local Arena (`POST /v1/arena/runs` + leaderboard)
+- [x] Zero-build `/ui` Playground, Observability Dashboard, Model Manager & Arena frontend
+- [x] `localforge` CLI (`doctor`, `serve`, `stats`, `models`) & smart RAM-aware default model
+- [x] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment
+- [ ] Apple Silicon `mlx/` backend (`mlx-lm`) for MLX vs. Ollama Arena benchmarking
+- [ ] Vision (`image_url`) support and batch JSONL eval suites in the Arena
+- [ ] `/readyz` readiness check and concurrency limiter (`MAX_CONCURRENT_REQUESTS`)
 - [ ] API-key authentication
-- [ ] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment

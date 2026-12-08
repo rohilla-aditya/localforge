@@ -32,23 +32,47 @@ class ChatBackend(Backend):
     """Fake backend with a native chat API. Behaves like Ollama: an empty 'accepted' chunk first."""
 
     def __init__(self, fail: Exception | None = None, fail_midstream: Exception | None = None,
-                 stats: GenerationStats = STATS, hang: bool = False):
+                 stats: GenerationStats = STATS, hang: bool = False, tool_calls: list[dict] | None = None,
+                 embeddings: list[list[float]] | None = None):
         self.fail, self.fail_midstream, self.stats, self.hang = fail, fail_midstream, stats, hang
+        self.tool_calls = tool_calls
+        self.embeddings = embeddings
         self.calls: list[dict] = []
+        self.embed_calls: list[dict] = []
         self.stream_closed = False
 
-    async def chat_completion(self, messages, model, temperature=0.7, max_tokens=4096, think=None):
-        self.calls.append(dict(messages=messages, model=model, temperature=temperature, max_tokens=max_tokens, think=think))
+    async def chat_completion(
+        self, messages, model, temperature=0.7, max_tokens=4096, think=None,
+        stop=None, response_format=None, tools=None,
+    ):
+        self.calls.append(dict(
+            messages=messages, model=model, temperature=temperature, max_tokens=max_tokens,
+            think=think, stop=stop, response_format=response_format, tools=tools,
+        ))
         if self.fail:
             raise self.fail
+        if self.tool_calls:
+            stats = GenerationStats(prompt_tokens=12, completion_tokens=15, finish_reason="tool_calls", eval_ms=500.0)
+            return GenerationResult(text="", tool_calls=self.tool_calls, stats=stats)
         return GenerationResult(text="Paris.", thinking="Capital of France.", stats=self.stats)
 
-    async def chat_completion_stream(self, messages, model, temperature=0.7, max_tokens=4096, think=None):
-        self.calls.append(dict(messages=messages, model=model, think=think))
+    async def chat_completion_stream(
+        self, messages, model, temperature=0.7, max_tokens=4096, think=None,
+        stop=None, response_format=None, tools=None,
+    ):
+        self.calls.append(dict(
+            messages=messages, model=model, think=think,
+            stop=stop, response_format=response_format, tools=tools,
+        ))
         try:
             if self.fail:
                 raise self.fail
             yield StreamChunk()  # accepted
+            if self.tool_calls:
+                yield StreamChunk(tool_calls=self.tool_calls)
+                stats = GenerationStats(prompt_tokens=12, completion_tokens=15, finish_reason="tool_calls", eval_ms=500.0)
+                yield StreamChunk(stats=stats)
+                return
             yield StreamChunk(thinking="Capital of France.")
             if self.hang:
                 await asyncio.sleep(30)
@@ -67,7 +91,12 @@ class ChatBackend(Backend):
         raise AssertionError("chat should not fall back to stream")
 
     async def embed(self, texts, model):
-        return []
+        self.embed_calls.append({"texts": texts, "model": model})
+        if self.fail:
+            raise self.fail
+        if self.embeddings is not None:
+            return self.embeddings
+        return [[0.1, 0.2, 0.3] for _ in texts]
 
     async def list_models(self):
         return [ModelInfo(id="ollama/gemma4:12b", backend="ollama")]
@@ -244,10 +273,12 @@ async def test_invalid_requests_are_openai_400s(client, log_mock, body, param):
 
 @pytest.mark.parametrize("extra, param", [
     ({"n": 2}, "n"),
-    ({"tools": [{"type": "function", "function": {"name": "f"}}]}, "tools"),
-    ({"response_format": {"type": "json_object"}}, "response_format"),
+    ({"response_format": {"type": "xml"}}, "response_format"),
+    ({"response_format": {"type": "json_schema", "json_schema": {"name": "bad"}}}, "response_format"),
+    ({"tool_choice": "required"}, "tool_choice"),
+    ({"tools": [{"type": "invalid"}]}, "tools.0"),
+    ({"stop": ["a", "b", "c", "d", "e"]}, "stop"),
     ({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}, "messages.0.content"),
-    ({"messages": [{"role": "tool", "content": "42", "tool_call_id": "1"}]}, "messages.0.role"),
 ])
 async def test_unsupported_features_are_rejected_not_ignored(client, log_mock, extra, param):
     backend = ChatBackend()
@@ -257,6 +288,211 @@ async def test_unsupported_features_are_rejected_not_ignored(client, log_mock, e
     assert backend.calls == []
     kw = log_mock.call_args.kwargs
     assert kw["model"] == "gemma4:12b" and kw["error"] == r.json()["error"]["message"]
+
+
+# ── Phase 1: stop, JSON mode / json_schema, tool calling, /v1/embeddings ───
+
+@pytest.mark.parametrize("stop_in, expected", [("END", ["END"]), (["\n", "STOP"], ["\n", "STOP"])])
+async def test_stop_sequences_are_forwarded(client, log_mock, stop_in, expected):
+    backend = ChatBackend()
+    install(backend)
+    r = await client.post("/v1/chat/completions", json={**ASK, "stop": stop_in})
+    assert r.status_code == 200
+    assert backend.calls[0]["stop"] == expected
+
+
+async def test_response_format_json_object_and_json_schema(client, log_mock):
+    backend = ChatBackend()
+    install(backend)
+    r1 = await client.post("/v1/chat/completions", json={**ASK, "response_format": {"type": "json_object"}})
+    assert r1.status_code == 200
+    assert backend.calls[0]["response_format"] == "json"
+
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}
+    r2 = await client.post("/v1/chat/completions", json={
+        **ASK,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}},
+    })
+    assert r2.status_code == 200
+    assert backend.calls[1]["response_format"] == schema
+
+
+SAMPLE_TOOLS = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}]
+SAMPLE_CALLS = [{"id": "call_abc123", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Tokyo"}'}}]
+
+
+async def test_tool_calling_non_stream_and_multi_turn(client, log_mock):
+    backend = ChatBackend(tool_calls=SAMPLE_CALLS)
+    install(backend)
+    r = await client.post("/v1/chat/completions", json={**ASK, "tools": SAMPLE_TOOLS, "tool_choice": "auto"})
+    assert r.status_code == 200
+    choice = r.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["tool_calls"] == SAMPLE_CALLS
+    assert backend.calls[0]["tools"] == SAMPLE_TOOLS
+
+    # Second turn: assistant tool_calls + tool response, with tool_choice="none"
+    backend2 = ChatBackend()
+    install(backend2)
+    r2 = await client.post("/v1/chat/completions", json={
+        "model": "gemma4:12b",
+        "tools": SAMPLE_TOOLS,
+        "tool_choice": "none",
+        "messages": [
+            {"role": "user", "content": "Weather in Tokyo?"},
+            {"role": "assistant", "content": None, "tool_calls": SAMPLE_CALLS},
+            {"role": "tool", "tool_call_id": "call_abc123", "name": "get_weather", "content": '{"temp_c": 22}'},
+        ],
+    })
+    assert r2.status_code == 200
+    assert backend2.calls[0]["tools"] is None
+    assert backend2.calls[0]["messages"][1]["tool_calls"] == SAMPLE_CALLS
+    assert backend2.calls[0]["messages"][2] == {
+        "role": "tool", "content": '{"temp_c": 22}', "tool_call_id": "call_abc123", "name": "get_weather",
+    }
+
+
+async def test_tool_calling_streaming(client, log_mock):
+    backend = ChatBackend(tool_calls=SAMPLE_CALLS)
+    install(backend)
+    r = await client.post("/v1/chat/completions", json={**ASK, "tools": SAMPLE_TOOLS, "stream": True})
+    assert r.status_code == 200
+    events = sse(r.text)
+    assert events[-1] == "[DONE]"
+    chunks = events[:-1]
+    tool_deltas = [c["choices"][0]["delta"]["tool_calls"] for c in chunks if "tool_calls" in c["choices"][0]["delta"]]
+    assert len(tool_deltas) == 1
+    assert tool_deltas[0][0]["index"] == 0
+    assert tool_deltas[0][0]["id"] == "call_abc123"
+    assert tool_deltas[0][0]["function"] == {"name": "get_weather", "arguments": '{"city": "Tokyo"}'}
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+async def test_timeout_error_is_504(client, log_mock):
+    install(ChatBackend(fail=TimeoutError("Ollama timed out")))
+    r = await client.post("/v1/chat/completions", json=ASK)
+    assert r.status_code == 504
+    assert r.json()["error"]["code"] == "backend_timeout"
+
+
+async def test_tools_on_prompt_only_backend_returns_400(client, log_mock):
+    class PromptOnly(Backend):
+        async def generate(self, prompt, model, temperature=0.7, max_tokens=4096, system=None, think=None, **kw):
+            return GenerationResult(text="ok", stats=STATS)
+        async def stream(self, *a, **k):
+            yield StreamChunk(stats=STATS)
+        async def embed(self, texts, model):
+            return []
+        async def list_models(self):
+            return []
+        async def health_check(self):
+            return True
+
+    install(PromptOnly(), "huggingface")
+    r = await client.post("/v1/chat/completions", json={
+        "model": "hf/gpt2",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": SAMPLE_TOOLS,
+    })
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "unsupported"
+
+
+async def test_openai_embeddings_ollama_and_hf_routing(client, log_mock):
+    ollama_backend = ChatBackend(embeddings=[[1.0, 2.0]])
+    hf_backend = ChatBackend(embeddings=[[0.5, 0.6], [0.7, 0.8]])
+    engine = InferenceEngine()
+    engine.backends["ollama"] = ollama_backend
+    engine.backends["huggingface"] = hf_backend
+    app.state.engine = engine
+
+    # Explicit ollama/ model routes to Ollama
+    r1 = await client.post("/v1/embeddings", json={"model": "ollama/nomic-embed-text", "input": "hello"})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["object"] == "list" and d1["model"] == "ollama/nomic-embed-text"
+    assert d1["data"] == [{"object": "embedding", "index": 0, "embedding": [1.0, 2.0]}]
+    assert ollama_backend.embed_calls == [{"texts": ["hello"], "model": "nomic-embed-text"}]
+    assert log_mock.call_args.kwargs["endpoint"] == "/v1/embeddings"
+    assert log_mock.call_args.kwargs["backend"] == "ollama"
+
+    # Bare sentence-transformers model routes to HuggingFace
+    r2 = await client.post("/v1/embeddings", json={
+        "model": "sentence-transformers/all-MiniLM-L6-v2",
+        "input": ["a", "b"],
+    })
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert len(d2["data"]) == 2 and d2["data"][1]["index"] == 1
+    assert hf_backend.embed_calls == [{"texts": ["a", "b"], "model": "sentence-transformers/all-MiniLM-L6-v2"}]
+    assert log_mock.call_args.kwargs["model"] == "sentence-transformers/all-MiniLM-L6-v2"
+
+
+@pytest.mark.parametrize("body, param", [
+    ({"model": "ollama/nomic-embed-text", "input": "hi", "encoding_format": "base64"}, "encoding_format"),
+    ({"model": "ollama/nomic-embed-text", "input": []}, "input"),
+    ({"input": "hi"}, "model"),
+])
+async def test_openai_embeddings_validation_errors(client, log_mock, body, param):
+    install(ChatBackend(), "ollama")
+    r = await client.post("/v1/embeddings", json=body)
+    assert r.status_code == 400
+    assert r.json()["error"]["param"] == param
+
+
+async def test_openai_embeddings_missing_model_is_404(client, log_mock):
+    install(ChatBackend(fail=ModelNotFoundError("not pulled")), "ollama")
+    r = await client.post("/v1/embeddings", json={"model": "ollama/missing", "input": "hi"})
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "model_not_found"
+
+
+async def test_ollama_chat_payload_translates_stop_format_and_tools():
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json={
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}],
+            },
+            "done": True,
+            "done_reason": "stop",
+            "prompt_eval_count": 10,
+            "eval_count": 5,
+        })
+
+    schema = {"type": "object", "properties": {"x": {"type": "integer"}}}
+    res = await ollama_with(handler).chat_completion(
+        messages=[
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": SAMPLE_CALLS},
+            {"role": "tool", "name": "get_weather", "content": "22C"},
+        ],
+        model="qwen2.5:7b",
+        stop=["END"],
+        response_format=schema,
+        tools=SAMPLE_TOOLS,
+    )
+    assert seen["options"]["stop"] == ["END"]
+    assert seen["format"] == schema
+    assert seen["tools"] == SAMPLE_TOOLS
+    # Assistant tool_call arguments were converted from JSON string to dict for Ollama
+    assert seen["messages"][1]["tool_calls"] == [{"function": {"name": "get_weather", "arguments": {"city": "Tokyo"}}}]
+    assert seen["messages"][2] == {"role": "tool", "content": "22C", "tool_name": "get_weather"}
+    # Returned tool_calls normalized to OpenAI wire format with stringified arguments and call_ id
+    assert res.stats.finish_reason == "tool_calls"
+    assert res.tool_calls[0]["id"].startswith("call_")
+    assert res.tool_calls[0]["function"] == {"name": "get_weather", "arguments": '{"city": "Paris"}'}
 
 
 async def test_other_routes_keep_fastapi_validation_errors(client, log_mock):

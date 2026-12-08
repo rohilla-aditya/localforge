@@ -257,5 +257,46 @@ async def test_init_db_migrates_old_schema(tmp_path, monkeypatch):
 
     async with test_engine.connect() as conn:
         cols = {row[1] for row in await conn.execute(text("PRAGMA table_info(requestlog)"))}
+        indexes = {row[1] for row in await conn.execute(text("PRAGMA index_list(requestlog)"))}
     assert set(db._ADDED_COLUMNS) <= cols
+    assert {"ix_requestlog_timestamp", "ix_requestlog_model"} <= indexes
     await test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_wal_pragma_is_applied(tmp_path):
+    from sqlalchemy import event, text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from src.db import logger as db
+
+    test_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'wal.db'}")
+    event.listen(test_engine.sync_engine, "connect", db._configure_sqlite)
+    async with test_engine.connect() as conn:
+        mode = (await conn.execute(text("PRAGMA journal_mode"))).scalar_one()
+    assert str(mode).lower() == "wal"
+    await test_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cors_options_preflight_is_not_logged(client, log_mock):
+    install(FakeBackend())
+    r = await client.options(
+        "/v1/chat/completions",
+        headers={"Origin": "http://localhost:3000", "Access-Control-Request-Method": "POST"},
+    )
+    assert r.status_code == 200
+    log_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_engine_shutdown_closes_all_backends():
+    engine = InferenceEngine()
+    engine.backends["ollama"].close = AsyncMock()
+    engine.backends["gemma4"].close = AsyncMock()
+    engine.backends["huggingface"].close = AsyncMock()
+
+    await engine.shutdown()
+
+    engine.backends["ollama"].close.assert_awaited_once()
+    engine.backends["gemma4"].close.assert_awaited_once()
+    engine.backends["huggingface"].close.assert_awaited_once()

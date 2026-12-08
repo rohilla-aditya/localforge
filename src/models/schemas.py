@@ -13,7 +13,7 @@ class Gemma4Variant(str, Enum):
     B26 = "gemma4:26b"   # ~16 GB MoE — best quality (recommended)
 
 
-DEFAULT_MODEL = Gemma4Variant.B26.value
+DEFAULT_MODEL = "auto"  # resolved at runtime: DEFAULT_MODEL env -> best pulled model -> RAM-selected Gemma 4 variant
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────

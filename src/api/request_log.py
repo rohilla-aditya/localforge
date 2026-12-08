@@ -24,7 +24,7 @@ from src.db.logger import log_request
 logger = logging.getLogger(__name__)
 
 # Paths that produce a log row. Health and model listing are excluded on purpose.
-LOGGED_PREFIXES = ("/v1/inference", "/v1/apps/", "/v1/chat/")
+LOGGED_PREFIXES = ("/v1/inference", "/v1/apps/", "/v1/chat/", "/v1/embeddings")
 
 
 @dataclass
@@ -66,6 +66,12 @@ def current_trace() -> RequestTrace | None:
 _pending_writes: set[asyncio.Future] = set()
 
 
+async def flush_pending_writes() -> None:
+    """Await any in-flight shielded log writes during graceful shutdown."""
+    if _pending_writes:
+        await asyncio.gather(*list(_pending_writes), return_exceptions=True)
+
+
 class RequestLogMiddleware:
     """Pure ASGI middleware (not BaseHTTPMiddleware) so streaming and disconnects pass through untouched."""
 
@@ -74,7 +80,11 @@ class RequestLogMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "")
-        if scope["type"] != "http" or not path.startswith(LOGGED_PREFIXES):
+        if (
+            scope["type"] != "http"
+            or scope.get("method") == "OPTIONS"
+            or not path.startswith(LOGGED_PREFIXES)
+        ):
             await self.app(scope, receive, send)
             return
 

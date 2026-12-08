@@ -5,15 +5,15 @@ WORKDIR /app
 # Install uv
 RUN pip install --no-cache-dir uv
 
-# Copy dependency files first for layer caching
-COPY pyproject.toml ./
+# Install locked production dependencies first for layer caching
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
 
-# Install dependencies
-RUN uv pip install --system --no-cache -e ".[dev]"
-
-# Copy source
+# Copy source and install the localforge package
 COPY src/ ./src/
+RUN uv sync --frozen --no-dev
 
+ENV PATH="/app/.venv/bin:$PATH"
 EXPOSE 8000
 
 CMD ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

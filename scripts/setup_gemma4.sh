@@ -52,15 +52,15 @@ else
 fi
 success "Total RAM: ${TOTAL_RAM_GB} GB"
 
-if   (( TOTAL_RAM_GB >= 20 )); then
+if   (( TOTAL_RAM_GB >= 32 )); then
     VARIANT="gemma4:26b"
-    REASON="≥20 GB RAM — using 26B MoE (best quality, ~3.8B active params)"
-elif (( TOTAL_RAM_GB >= 10 )); then
+    REASON="≥32 GB RAM — using 26B MoE (best quality, ~3.8B active params)"
+elif (( TOTAL_RAM_GB >= 12 )); then
     VARIANT="gemma4:12b"
-    REASON="10–20 GB RAM — using 12B (balanced)"
+    REASON="12–31 GB RAM — using 12B (balanced, avoids swapping on 16–24 GB machines)"
 else
     VARIANT="gemma4:e4b"
-    REASON="<10 GB RAM — using e4b (fastest, CPU-friendly)"
+    REASON="<12 GB RAM — using e4b (fastest, CPU-friendly)"
 fi
 info "Selected variant: ${BOLD}${VARIANT}${RESET}  (${REASON})"
 

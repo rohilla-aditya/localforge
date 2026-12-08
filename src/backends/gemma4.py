@@ -37,15 +37,19 @@ INDIC_SYSTEM_PROMPT = (
 )
 
 
+def select_variant_for_ram(ram_gb: float) -> Gemma4Variant:
+    """Pick the largest Gemma 4 variant that runs smoothly without swapping."""
+    if ram_gb < 12:
+        return Gemma4Variant.E4B
+    if ram_gb < 32:
+        return Gemma4Variant.B12
+    return Gemma4Variant.B26
+
+
 def _select_variant() -> Gemma4Variant:
     """Pick the largest Gemma 4 variant that fits in available system RAM."""
     ram_gb = psutil.virtual_memory().total / (1024**3)
-    if ram_gb < 8:
-        variant = Gemma4Variant.E4B
-    elif ram_gb <= 16:
-        variant = Gemma4Variant.B12
-    else:
-        variant = Gemma4Variant.B26
+    variant = select_variant_for_ram(ram_gb)
     logger.info("Detected %.1f GB RAM — selected variant %s", ram_gb, variant.value)
     return variant
 
@@ -60,14 +64,14 @@ class Gemma4Backend(OllamaBackend):
     - Applies a multilingual/Indic-aware system prompt by default
 
     RAM thresholds:
-        <8 GB   → gemma4:e4b  (~3 GB, CPU-friendly)
-        8–16 GB → gemma4:12b  (~8 GB, balanced)
-        >16 GB  → gemma4:26b  (~16 GB MoE, best quality)
+        <12 GB   → gemma4:e4b  (~4 GB, CPU-friendly)
+        12–31 GB → gemma4:12b  (~8 GB, balanced — ideal for 16–24 GB machines)
+        ≥32 GB   → gemma4:26b  (~16 GB MoE, best quality without swapping)
     """
 
     def __init__(
         self,
-        base_url: str = OLLAMA_BASE_URL,
+        base_url: str | None = None,
         variant: Gemma4Variant | None = None,
         system_prompt: str = INDIC_SYSTEM_PROMPT,
         timeout: float = 180.0,
@@ -83,13 +87,16 @@ class Gemma4Backend(OllamaBackend):
 
     # ── Overrides ────────────────────────────────────────────────────────────
 
-    def _chat_args(self, prompt, model, temperature, max_tokens, system, think) -> dict:
+    def _chat_args(
+        self, prompt, model, temperature, max_tokens, system, think, stop=None, response_format=None
+    ) -> dict:
         return dict(
             messages=[{"role": "user", "content": prompt}],
             model=model or self.variant.value,
-            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS),
+            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS, stop=stop),
             system=system or self.system_prompt,
             think=think,
+            response_format=response_format,
         )
 
     async def generate(
@@ -100,9 +107,13 @@ class Gemma4Backend(OllamaBackend):
         max_tokens: int = 4096,  # with thinking on, the thinking phase alone can use 350-700+ tokens
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> GenerationResult:
         """Generate via /api/chat — Gemma 4 follows instructions better through the chat API."""
-        return await self.chat_generate(**self._chat_args(prompt, model, temperature, max_tokens, system, think))
+        return await self.chat_generate(
+            **self._chat_args(prompt, model, temperature, max_tokens, system, think, stop, response_format)
+        )
 
     async def stream(
         self,
@@ -112,19 +123,27 @@ class Gemma4Backend(OllamaBackend):
         max_tokens: int = 4096,
         system: str | None = None,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Stream via /api/chat. Thinking arrives as separate chunks before the answer."""
-        async for chunk in self.chat_stream(**self._chat_args(prompt, model, temperature, max_tokens, system, think)):
+        async for chunk in self.chat_stream(
+            **self._chat_args(prompt, model, temperature, max_tokens, system, think, stop, response_format)
+        ):
             yield chunk
 
-    def _conversation_args(self, messages, model, temperature, max_tokens, think) -> dict:
+    def _conversation_args(
+        self, messages, model, temperature, max_tokens, think, stop=None, response_format=None, tools=None
+    ) -> dict:
         has_system = any(m["role"] == "system" for m in messages)
         return dict(
             messages=messages,
             model=model or self.variant.value,
-            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS),
+            options=self._options(temperature, max_tokens, GEMMA4_DEFAULTS, stop=stop),
             system=None if has_system else self.system_prompt,  # the caller's system prompt wins
             think=think,
+            response_format=response_format,
+            tools=tools,
         )
 
     async def chat_completion(
@@ -134,8 +153,15 @@ class Gemma4Backend(OllamaBackend):
         temperature: float = GEMMA4_DEFAULTS["temperature"],
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> GenerationResult:
-        return await self.chat_generate(**self._conversation_args(messages, model, temperature, max_tokens, think))
+        return await self.chat_generate(
+            **self._conversation_args(
+                messages, model, temperature, max_tokens, think, stop, response_format, tools
+            )
+        )
 
     async def chat_completion_stream(
         self,
@@ -144,8 +170,15 @@ class Gemma4Backend(OllamaBackend):
         temperature: float = GEMMA4_DEFAULTS["temperature"],
         max_tokens: int = 4096,
         think: bool | None = None,
+        stop: list[str] | None = None,
+        response_format: str | dict | None = None,
+        tools: list[dict] | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        async for chunk in self.chat_stream(**self._conversation_args(messages, model, temperature, max_tokens, think)):
+        async for chunk in self.chat_stream(
+            **self._conversation_args(
+                messages, model, temperature, max_tokens, think, stop, response_format, tools
+            )
+        ):
             yield chunk
 
     async def chat_indic(
@@ -165,9 +198,19 @@ class Gemma4Backend(OllamaBackend):
 
     async def list_models(self) -> list[ModelInfo]:
         all_models = await super().list_models()
-        gemma4_ids = {v.value for v in Gemma4Variant}
-        gemma4_models = [m for m in all_models if any(g in m.id for g in gemma4_ids)]
-        return gemma4_models if gemma4_models else all_models
+        gemma4_models = []
+        for m in all_models:
+            bare = m.id.removeprefix("ollama/")
+            if bare.startswith("gemma4"):
+                gemma4_models.append(
+                    ModelInfo(
+                        id=bare,
+                        backend="gemma4",
+                        size=m.size,
+                        description=m.description,
+                    )
+                )
+        return gemma4_models
 
     async def generate_raw(
         self,

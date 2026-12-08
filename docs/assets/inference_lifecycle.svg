@@ -1,0 +1,278 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img" aria-label="Animated diagram of local LLM inference phases: Load, Prefill, and Decode">
+  <style>
+    .bg { fill: #0d1117; stroke: #263042; stroke-width: 1.5; }
+    .card { fill: #141a24; stroke: #263042; stroke-width: 1.2; }
+    .subbox { fill: #0c1018; stroke: #2c384e; stroke-width: 1; }
+    .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #e6edf3; }
+    .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #8b949e; }
+    .card-title { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; letter-spacing: 0.04em; }
+    .card-sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #9aa5b8; }
+    .body { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #c9d1d9; }
+    .muted { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #8b949e; }
+    .mono { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .mono-sm { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+    /* Phase 1: Load (0% -> 26%) */
+    @keyframes loadCardGlow {
+      0%, 26% { stroke: #fbbf24; stroke-width: 1.8; }
+      30%, 100% { stroke: #263042; stroke-width: 1.2; }
+    }
+    @keyframes loadBarFill {
+      0% { width: 0px; }
+      22%, 100% { width: 246px; }
+    }
+    @keyframes loadVramFill {
+      0% { height: 0px; y: 215px; }
+      22%, 100% { height: 48px; y: 167px; }
+    }
+    @keyframes dashMove {
+      from { stroke-dashoffset: 24; }
+      to { stroke-dashoffset: 0; }
+    }
+    @keyframes loadArrowActive {
+      0%, 24% { opacity: 1; }
+      28%, 100% { opacity: 0.25; }
+    }
+
+    /* Phase 2: Prefill (27% -> 50%) */
+    @keyframes prefillCardGlow {
+      0%, 25% { stroke: #263042; stroke-width: 1.2; }
+      28%, 50% { stroke: #38bdf8; stroke-width: 1.8; }
+      54%, 100% { stroke: #263042; stroke-width: 1.2; }
+    }
+    @keyframes prefillFlash {
+      0%, 26% { fill: #0c1018; stroke: #2c384e; }
+      30%, 47% { fill: rgba(56, 189, 248, 0.24); stroke: #38bdf8; }
+      52%, 100% { fill: rgba(56, 189, 248, 0.10); stroke: #29688a; }
+    }
+    @keyframes prefillArrowPulse {
+      0%, 27% { opacity: 0.2; }
+      32%, 47% { opacity: 1; }
+      52%, 100% { opacity: 0.25; }
+    }
+    @keyframes kvCacheFill {
+      0%, 28% { fill: #0c1018; stroke: #2c384e; }
+      36%, 96% { fill: rgba(56, 189, 248, 0.18); stroke: #38bdf8; }
+      100% { fill: #0c1018; stroke: #2c384e; }
+    }
+    @keyframes ttftPing {
+      0%, 43% { opacity: 0.35; }
+      47%, 58% { opacity: 1; }
+      65%, 100% { opacity: 0.65; }
+    }
+
+    /* Phase 3: Decode (51% -> 94%) */
+    @keyframes decodeCardGlow {
+      0%, 50% { stroke: #263042; stroke-width: 1.2; }
+      53%, 94% { stroke: #34d399; stroke-width: 1.8; }
+      98%, 100% { stroke: #263042; stroke-width: 1.2; }
+    }
+    @keyframes memBwPulse {
+      0%, 50% { opacity: 0.2; }
+      54%, 58%, 63%, 67%, 72%, 76%, 81%, 85%, 90%, 93% { opacity: 1; }
+      60%, 69%, 78%, 87%, 96%, 100% { opacity: 0.25; }
+    }
+    @keyframes tok1 { 0%, 52% { opacity: 0.18; stroke: #2c384e; } 55%, 96% { opacity: 1; stroke: #34d399; } 100% { opacity: 0.18; } }
+    @keyframes tok2 { 0%, 60% { opacity: 0.18; stroke: #2c384e; } 63%, 96% { opacity: 1; stroke: #34d399; } 100% { opacity: 0.18; } }
+    @keyframes tok3 { 0%, 68% { opacity: 0.18; stroke: #2c384e; } 71%, 96% { opacity: 1; stroke: #34d399; } 100% { opacity: 0.18; } }
+    @keyframes tok4 { 0%, 76% { opacity: 0.18; stroke: #2c384e; } 79%, 96% { opacity: 1; stroke: #34d399; } 100% { opacity: 0.18; } }
+    @keyframes tok5 { 0%, 84% { opacity: 0.18; stroke: #2c384e; } 87%, 96% { opacity: 1; stroke: #34d399; } 100% { opacity: 0.18; } }
+
+    .c-load { animation: loadCardGlow 10s linear infinite; }
+    .c-prefill { animation: prefillCardGlow 10s linear infinite; }
+    .c-decode { animation: decodeCardGlow 10s linear infinite; }
+
+    .load-bar { animation: loadBarFill 10s ease-out infinite; }
+    .vram-fill { animation: loadVramFill 10s ease-out infinite; }
+    .load-arrows { stroke-dasharray: 6 6; animation: dashMove 0.7s linear infinite, loadArrowActive 10s linear infinite; }
+
+    .pf-tok { animation: prefillFlash 10s linear infinite; }
+    .pf-arrow { animation: prefillArrowPulse 10s linear infinite; }
+    .kv-box { animation: kvCacheFill 10s linear infinite; }
+    .ttft-pill { animation: ttftPing 10s linear infinite; }
+
+    .bw-arrow { stroke-dasharray: 4 4; animation: dashMove 0.55s linear infinite, memBwPulse 10s linear infinite; }
+    .d-tok-1 { animation: tok1 10s linear infinite; }
+    .d-tok-2 { animation: tok2 10s linear infinite; }
+    .d-tok-3 { animation: tok3 10s linear infinite; }
+    .d-tok-4 { animation: tok4 10s linear infinite; }
+    .d-tok-5 { animation: tok5 10s linear infinite; }
+  </style>
+
+  <!-- Outer container -->
+  <rect x="1" y="1" width="958" height="558" rx="14" class="bg"/>
+
+  <!-- Header -->
+  <text x="24" y="34" class="title">How Local LLM Inference Works — Load, Prefill &amp; Decode</text>
+  <text x="24" y="54" class="subtitle">Every localforge request measures all three phases, writes them to SQLite, and plots them in /ui</text>
+  <rect x="812" y="18" width="124" height="24" rx="12" fill="#182030" stroke="#2c384e"/>
+  <circle cx="826" cy="30" r="3.5" fill="#34d399"/>
+  <text x="836" y="34" class="mono-sm" fill="#9aa5b8">Animated · 10s</text>
+
+  <!-- ═══════════════════ CARD 1: LOAD ═══════════════════ -->
+  <rect x="24" y="74" width="288" height="296" rx="10" class="card c-load"/>
+  <rect x="38" y="88" width="76" height="22" rx="11" fill="rgba(251, 191, 36, 0.16)"/>
+  <text x="51" y="103" class="card-title" fill="#fbbf24">1 · LOAD</text>
+  <rect x="228" y="88" width="70" height="22" rx="6" fill="#0c1018" stroke="#3a3320"/>
+  <text x="263" y="103" text-anchor="middle" class="mono" fill="#fbbf24">load_ms</text>
+  <text x="38" y="130" class="card-sub">Copy model weights from SSD into RAM / GPU</text>
+
+  <!-- SSD -> GPU transfer visual -->
+  <rect x="40" y="165" width="80" height="52" rx="8" class="subbox"/>
+  <text x="80" y="187" text-anchor="middle" class="mono" fill="#e6edf3">SSD</text>
+  <text x="80" y="203" text-anchor="middle" class="mono-sm" fill="#8b949e">4.6 GB</text>
+
+  <g class="load-arrows" stroke="#fbbf24" stroke-width="2" fill="none">
+    <line x1="126" y1="184" x2="196" y2="184"/>
+    <line x1="126" y1="198" x2="196" y2="198"/>
+  </g>
+  <polygon points="196,180 203,184 196,188" fill="#fbbf24"/>
+  <polygon points="196,194 203,198 196,202" fill="#fbbf24"/>
+
+  <rect x="206" y="165" width="90" height="52" rx="8" class="subbox"/>
+  <rect x="208" y="167" width="86" height="48" rx="6" fill="rgba(251, 191, 36, 0.22)" class="vram-fill"/>
+  <text x="251" y="187" text-anchor="middle" class="mono" fill="#e6edf3">GPU VRAM</text>
+  <text x="251" y="203" text-anchor="middle" class="mono-sm" fill="#fbbf24">100% GPU</text>
+
+  <!-- Progress bar -->
+  <rect x="40" y="236" width="246" height="8" rx="4" fill="#0c1018"/>
+  <rect x="40" y="236" width="246" height="8" rx="4" fill="#fbbf24" class="load-bar"/>
+  <text x="163" y="264" text-anchor="middle" class="mono-sm" fill="#fbbf24">Cold start: ~3–15s  ·  Warm: ~0ms</text>
+
+  <line x1="38" y1="286" x2="298" y2="286" stroke="#222b3c"/>
+  <text x="38" y="308" class="body"><tspan font-weight="700" fill="#e6edf3">Bottleneck:</tspan> SSD &amp; memory copy</text>
+  <text x="38" y="328" class="muted">Only happens when a model isn't loaded</text>
+  <text x="38" y="345" class="muted">in memory yet (cold start).</text>
+
+  <!-- ═══════════════════ CARD 2: PREFILL ═══════════════════ -->
+  <rect x="336" y="74" width="288" height="296" rx="10" class="card c-prefill"/>
+  <rect x="350" y="88" width="96" height="22" rx="11" fill="rgba(56, 189, 248, 0.16)"/>
+  <text x="362" y="103" class="card-title" fill="#38bdf8">2 · PREFILL</text>
+  <rect x="498" y="88" width="112" height="22" rx="6" fill="#0c1018" stroke="#1e3c52"/>
+  <text x="554" y="103" text-anchor="middle" class="mono" fill="#38bdf8">prompt_eval_ms</text>
+  <text x="350" y="130" class="card-sub">Process ALL prompt tokens in parallel</text>
+
+  <!-- 4 parallel prompt tokens -->
+  <g>
+    <rect x="354" y="158" width="58" height="28" rx="6" class="pf-tok" stroke-width="1.2"/>
+    <text x="383" y="176" text-anchor="middle" class="mono-sm" fill="#e6edf3">Explain</text>
+
+    <rect x="419" y="158" width="44" height="28" rx="6" class="pf-tok" stroke-width="1.2"/>
+    <text x="441" y="176" text-anchor="middle" class="mono-sm" fill="#e6edf3">KV-</text>
+
+    <rect x="470" y="158" width="56" height="28" rx="6" class="pf-tok" stroke-width="1.2"/>
+    <text x="498" y="176" text-anchor="middle" class="mono-sm" fill="#e6edf3">cache</text>
+
+    <rect x="533" y="158" width="73" height="28" rx="6" class="pf-tok" stroke-width="1.2"/>
+    <text x="569" y="176" text-anchor="middle" class="mono-sm" fill="#e6edf3">briefly.</text>
+  </g>
+
+  <!-- Parallel arrows downward -->
+  <g class="pf-arrow" stroke="#38bdf8" stroke-width="1.8">
+    <line x1="383" y1="188" x2="383" y2="210"/>
+    <line x1="441" y1="188" x2="441" y2="210"/>
+    <line x1="498" y1="188" x2="498" y2="210"/>
+    <line x1="569" y1="188" x2="569" y2="210"/>
+  </g>
+  <g class="pf-arrow" fill="#38bdf8">
+    <polygon points="379,208 383,215 387,208"/>
+    <polygon points="437,208 441,215 445,208"/>
+    <polygon points="494,208 498,215 502,208"/>
+    <polygon points="565,208 569,215 573,208"/>
+  </g>
+
+  <!-- KV-Cache box -->
+  <rect x="354" y="217" width="252" height="32" rx="7" class="kv-box" stroke-width="1.2"/>
+  <text x="480" y="237" text-anchor="middle" class="mono" fill="#e6edf3">KV-Cache (Keys &amp; Values stored)</text>
+
+  <!-- TTFT highlight -->
+  <g class="ttft-pill">
+    <rect x="354" y="256" width="252" height="22" rx="11" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1"/>
+    <text x="480" y="271" text-anchor="middle" class="mono-sm" fill="#38bdf8">⚡ Token #1 ready → TTFT ≈ load + prefill</text>
+  </g>
+
+  <line x1="350" y1="286" x2="610" y2="286" stroke="#222b3c"/>
+  <text x="350" y="308" class="body"><tspan font-weight="700" fill="#e6edf3">Bottleneck:</tspan> GPU compute (FLOPS)</text>
+  <text x="350" y="328" class="muted">Single parallel GEMM pass — hundreds to</text>
+  <text x="350" y="345" class="muted">thousands of prompt tok/s on Metal/CUDA.</text>
+
+  <!-- ═══════════════════ CARD 3: DECODE ═══════════════════ -->
+  <rect x="648" y="74" width="288" height="296" rx="10" class="card c-decode"/>
+  <rect x="662" y="88" width="92" height="22" rx="11" fill="rgba(52, 211, 153, 0.16)"/>
+  <text x="674" y="103" class="card-title" fill="#34d399">3 · DECODE</text>
+  <rect x="810" y="88" width="112" height="22" rx="6" fill="#0c1018" stroke="#1e4438"/>
+  <text x="866" y="103" text-anchor="middle" class="mono" fill="#34d399">eval_ms · tok/s</text>
+  <text x="662" y="130" class="card-sub">Generate output 1 token at a time (sequential)</text>
+
+  <!-- Memory bandwidth read box -->
+  <rect x="666" y="156" width="252" height="32" rx="7" class="subbox"/>
+  <text x="792" y="176" text-anchor="middle" class="mono-sm" fill="#c9d1d9">Active Weights + KV-Cache (read per token)</text>
+
+  <!-- Memory bandwidth pulse arrow -->
+  <g class="bw-arrow" stroke="#34d399" stroke-width="2">
+    <line x1="792" y1="190" x2="792" y2="213"/>
+  </g>
+  <polygon points="788,211 792,218 796,211" fill="#34d399"/>
+
+  <!-- 5 sequential output tokens -->
+  <g>
+    <rect x="666" y="220" width="38" height="28" rx="6" fill="rgba(52, 211, 153, 0.20)" stroke-width="1.3" class="d-tok-1"/>
+    <text x="685" y="238" text-anchor="middle" fill="#e6edf3" class="mono-sm d-tok-1">It</text>
+
+    <rect x="710" y="220" width="52" height="28" rx="6" fill="rgba(52, 211, 153, 0.20)" stroke-width="1.3" class="d-tok-2"/>
+    <text x="736" y="238" text-anchor="middle" fill="#e6edf3" class="mono-sm d-tok-2">saves</text>
+
+    <rect x="768" y="220" width="46" height="28" rx="6" fill="rgba(52, 211, 153, 0.20)" stroke-width="1.3" class="d-tok-3"/>
+    <text x="791" y="238" text-anchor="middle" fill="#e6edf3" class="mono-sm d-tok-3">past</text>
+
+    <rect x="820" y="220" width="44" height="28" rx="6" fill="rgba(52, 211, 153, 0.20)" stroke-width="1.3" class="d-tok-4"/>
+    <text x="842" y="238" text-anchor="middle" fill="#e6edf3" class="mono-sm d-tok-4">K,V</text>
+
+    <rect x="870" y="220" width="48" height="28" rx="6" fill="rgba(52, 211, 153, 0.20)" stroke-width="1.3" class="d-tok-5"/>
+    <text x="894" y="238" text-anchor="middle" fill="#e6edf3" class="mono-sm d-tok-5">fast.</text>
+  </g>
+
+  <rect x="666" y="256" width="252" height="22" rx="11" fill="rgba(52, 211, 153, 0.12)" stroke="#24664f" stroke-width="1"/>
+  <text x="792" y="271" text-anchor="middle" class="mono-sm" fill="#34d399">max tok/s ≈ Mem BW (GB/s) / Weights (GB)</text>
+
+  <line x1="662" y1="286" x2="922" y2="286" stroke="#222b3c"/>
+  <text x="662" y="308" class="body"><tspan font-weight="700" fill="#e6edf3">Bottleneck:</tspan> Memory bandwidth (GB/s)</text>
+  <text x="662" y="328" class="muted">Every generated token (including thinking)</text>
+  <text x="662" y="345" class="muted">must stream active weights through GPU.</text>
+
+  <!-- ═══════════════════ BOTTOM PANEL: REAL HARDWARE COMPARISON ═══════════════════ -->
+  <rect x="24" y="388" width="912" height="150" rx="10" class="card"/>
+  <text x="40" y="413" class="card-title" fill="#e6edf3">READING THE OBSERVABILITY BAR IN /ui  (qwen2.5:7b · Apple M4 Pro 24 GB)</text>
+
+  <!-- Legend -->
+  <rect x="706" y="403" width="10" height="10" rx="2" fill="#fbbf24"/>
+  <text x="721" y="412" class="muted">Load</text>
+  <rect x="764" y="403" width="10" height="10" rx="2" fill="#38bdf8"/>
+  <text x="779" y="412" class="muted">Prefill</text>
+  <rect x="830" y="403" width="10" height="10" rx="2" fill="#34d399"/>
+  <text x="845" y="412" class="muted">Decode</text>
+
+  <!-- Row 1: Warm Metal GPU -->
+  <text x="40" y="446" class="mono" fill="#34d399">Warm Metal (100% GPU)</text>
+  <rect x="220" y="434" width="310" height="15" rx="7" fill="#0c1018"/>
+  <rect x="220" y="434" width="3" height="15" rx="2" fill="#fbbf24"/>
+  <rect x="223" y="434" width="20" height="15" fill="#38bdf8"/>
+  <rect x="243" y="434" width="12" height="15" rx="4" fill="#34d399"/>
+  <text x="544" y="446" class="mono-sm" fill="#c9d1d9">0ms load · 318ms prefill · 179ms decode → <tspan fill="#34d399" font-weight="700">39.0 tok/s</tspan></text>
+
+  <!-- Row 2: Cold Metal GPU -->
+  <text x="40" y="482" class="mono" fill="#e6edf3">Cold Metal (1st req)</text>
+  <rect x="220" y="470" width="310" height="15" rx="7" fill="#0c1018"/>
+  <rect x="220" y="470" width="270" height="15" rx="7" fill="#fbbf24"/>
+  <rect x="490" y="470" width="8" height="15" fill="#38bdf8"/>
+  <rect x="498" y="470" width="5" height="15" rx="3" fill="#34d399"/>
+  <text x="544" y="482" class="mono-sm" fill="#c9d1d9">14.6s load · 318ms prefill · 179ms decode → <tspan fill="#34d399" font-weight="700">39.0 tok/s</tspan></text>
+
+  <!-- Row 3: Rosetta CPU-only -->
+  <text x="40" y="518" class="mono" fill="#fbbf24">CPU / Rosetta (0% GPU)</text>
+  <rect x="220" y="506" width="310" height="15" rx="7" fill="#0c1018"/>
+  <rect x="220" y="506" width="68" height="15" rx="7" fill="#fbbf24"/>
+  <rect x="288" y="506" width="210" height="15" fill="#38bdf8"/>
+  <rect x="498" y="506" width="32" height="15" rx="5" fill="#f87171"/>
+  <text x="544" y="518" class="mono-sm" fill="#c9d1d9">3.6s load · 11.4s prefill · 1.6s decode → <tspan fill="#f87171" font-weight="700">3.8 tok/s (10×)</tspan></text>
+</svg>

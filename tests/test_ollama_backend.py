@@ -114,3 +114,61 @@ def test_ollama_base_url_from_env(monkeypatch):
         monkeypatch.delenv("OLLAMA_BASE_URL")
         importlib.reload(ollama_mod)
         importlib.reload(gemma4_mod)
+
+
+@pytest.mark.asyncio
+async def test_embed_uses_batch_api_and_maps_missing_model():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]]})
+
+    vecs = await backend_with(handler).embed(["a", "b"], model="nomic-embed-text")
+    assert seen == {"path": "/api/embed", "body": {"model": "nomic-embed-text", "input": ["a", "b"]}}
+    assert vecs == [[0.1, 0.2], [0.3, 0.4]]
+
+    def missing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": "model 'nope' not found"})
+
+    with pytest.raises(ModelNotFoundError):
+        await backend_with(missing_handler).embed(["a"], model="nope")
+
+
+@pytest.mark.asyncio
+async def test_embed_falls_back_to_legacy_endpoint():
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/api/embed":
+            return httpx.Response(404, text="404 page not found")
+        return httpx.Response(200, json={"embedding": [1.0, 2.0]})
+
+    vecs = await backend_with(handler).embed(["hello"], model="nomic-embed-text")
+    assert paths == ["/api/embed", "/api/embeddings"]
+    assert vecs == [[1.0, 2.0]]
+
+
+@pytest.mark.asyncio
+async def test_timeout_raises_timeout_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    with pytest.raises(TimeoutError, match="timed out"):
+        await backend_with(handler).generate("hi", model="qwen2.5:7b")
+
+
+def test_stats_handles_null_token_counts():
+    s = _stats({"prompt_eval_count": None, "eval_count": None, "done_reason": "stop"})
+    assert (s.prompt_tokens, s.completion_tokens) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_pull_model_raises_on_in_band_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=json.dumps({"error": "pull model manifest: file does not exist"}) + "\n")
+
+    with pytest.raises(RuntimeError, match="file does not exist"):
+        await backend_with(handler).pull_model("nonexistent:latest")

@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from src.engine.engine import InferenceEngine
-from src.db.logger import init_db
-from src.api import health, inference, apps, openai_compat
-from src.api.request_log import RequestLogMiddleware
+from src.db.logger import close_db, init_db
+from src.api import health, inference, apps, openai_compat, arena, stats, models_mgmt
+from src.api.request_log import RequestLogMiddleware, flush_pending_writes
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
+_log_level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, _log_level_name, logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+)
 logger = logging.getLogger(__name__)
 
 
@@ -28,19 +36,27 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Shutting down localforge…")
     await engine.shutdown()
+    await flush_pending_writes()
+    await close_db()
 
 
 app = FastAPI(
     title="localforge",
-    description="Local-first ML inference platform — Ollama + HuggingFace + ONNX",
+    description="Local-first ML inference platform — Ollama + HuggingFace",
     version="0.1.0",
     lifespan=lifespan,
 )
 
+_cors_origins_env = os.environ.get("CORS_ALLOW_ORIGINS")
+_cors_kwargs = (
+    {"allow_origins": [o.strip() for o in _cors_origins_env.split(",") if o.strip()]}
+    if _cors_origins_env
+    else {"allow_origin_regex": r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"}
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    **_cors_kwargs,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -49,14 +65,26 @@ app.add_middleware(
 app.add_middleware(RequestLogMiddleware)
 
 app.include_router(health.router)
+app.include_router(models_mgmt.router)
 app.include_router(inference.router)
 app.include_router(apps.router)
 app.include_router(openai_compat.router)
+app.include_router(arena.router)
+app.include_router(stats.router)
 
 app.add_exception_handler(openai_compat.OpenAIError, openai_compat.openai_error_handler)
 app.add_exception_handler(RequestValidationError, openai_compat.validation_error_handler)
 
+_UI_DIR = Path(__file__).resolve().parent / "ui"
+app.mount("/ui/static", StaticFiles(directory=_UI_DIR / "static"), name="ui-static")
+
+
+@app.get("/ui", include_in_schema=False)
+@app.get("/ui/", include_in_schema=False)
+async def ui_index() -> FileResponse:
+    return FileResponse(_UI_DIR / "index.html", media_type="text/html")
+
 
 @app.get("/")
 async def root():
-    return {"service": "localforge", "version": "0.1.0", "docs": "/docs"}
+    return {"service": "localforge", "version": "0.1.0", "docs": "/docs", "ui": "/ui"}

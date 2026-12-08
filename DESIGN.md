@@ -138,8 +138,11 @@ error event inside a 200 stream.
 |--------|------|-----------|
 | Health | `health.py` | `GET /health`, `GET /v1/models` |
 | Inference | `inference.py` | `POST /v1/inference`, `POST /v1/inference/stream` |
-| OpenAI | `openai_compat.py` | `POST /v1/chat/completions` (schemas in `src/models/openai.py`) |
+| OpenAI | `openai_compat.py` | `POST /v1/chat/completions`, `POST /v1/embeddings` (schemas in `src/models/openai.py`) |
 | Apps | `apps.py` | `POST /v1/apps/summarize`, `POST /v1/apps/embeddings`, `POST /v1/apps/code` |
+| Arena | `arena.py` | `POST /v1/arena/runs`, `POST /v1/arena/runs/stream`, `GET/DELETE /v1/arena/runs/{id}`, `GET /v1/arena/leaderboard`, `GET /v1/arena/rubric` |
+| Observability | `stats.py` | `GET /v1/stats/summary`, `GET /v1/stats/logs`, `GET /v1/system` (plus static `/ui` mounted in `main.py`) |
+| Model Lifecycle | `models_mgmt.py` | `GET /v1/models/recommended`, `POST /v1/models/pull` (SSE), `POST /v1/models/unload` |
 
 ### `src/apps/` — High-Level App Layer
 Thin wrappers around `InferenceEngine` that add prompt engineering and response shaping:
@@ -149,10 +152,11 @@ Thin wrappers around `InferenceEngine` that add prompt engineering and response 
 | `summarizer.py` | Builds summarization prompt, enforces word limit, supports bullet mode |
 | `embeddings.py` | Normalises input to list, calls `engine.embed()` |
 | `code_assistant.py` | Code-focused prompts for `explain` / `review` / `complete`, routes to engine |
+| `arena.py` | `ArenaRunner`: sequential candidate streaming, blind shuffled labels, JSON-schema LLM-as-a-Judge scoring, SQLite persistence (`src/db/arena.py`) |
 
 ### `src/models/schemas.py` — Pydantic Models
 All request/response types live here. Notable defaults:
-- `DEFAULT_MODEL = "gemma4:26b"`
+- `DEFAULT_MODEL = "auto"` (resolved at runtime by `InferenceEngine.resolve_model()` via `DEFAULT_MODEL` env → best pulled model → RAM-selected Gemma 4 variant)
 - `max_tokens` capped at 32768 (accommodates thinking models)
 
 ### `src/api/request_log.py` + `src/db/logger.py` — Observability
@@ -198,12 +202,20 @@ other migration tooling — destructive schema changes need a manual step.
 |--------|------|-------------|
 | GET | `/health` | Backend health + version |
 | GET | `/v1/models` | All available models across backends (`models`, plus OpenAI-style `object`/`data`) |
-| POST | `/v1/chat/completions` | OpenAI-compatible chat completion, streaming or not |
+| POST | `/v1/chat/completions` | OpenAI-compatible chat completion (streaming, `stop`, JSON/schema mode, tool calling) |
+| POST | `/v1/embeddings` | OpenAI-compatible embeddings (Ollama `/api/embed` or HuggingFace) |
 | POST | `/v1/inference` | Non-streaming completion |
 | POST | `/v1/inference/stream` | SSE streaming completion |
 | POST | `/v1/apps/summarize` | Summarization (prompt-engineered) |
 | POST | `/v1/apps/embeddings` | Text embeddings |
 | POST | `/v1/apps/code` | Code assistant (`task`: explain / review / complete) |
+| POST | `/v1/arena/runs` | Run candidate models sequentially, score blindly with a judge model, persist to SQLite |
+| POST | `/v1/arena/runs/stream` | SSE-streamed Arena run (`run_start`, `candidate_*`, `judge_*`, `run_complete`) |
+| GET | `/v1/arena/leaderboard` | Aggregated model quality scores, win rates, and decode speed across runs |
+| GET | `/v1/stats/summary` | Aggregated KPIs, p50/p95 TTFT & latency, per-model breakdown, recent series |
+| GET | `/v1/stats/logs` | Paginated, filterable request log (`model`, `endpoint`, `status`) |
+| GET | `/v1/system` | Host RAM/arch, backend health, and loaded Ollama models with GPU VRAM % (`/api/ps`) |
+| GET | `/ui` | Zero-build HTML/CSS/JS Observability Dashboard, Live Arena & Leaderboard |
 
 Full interactive docs at `http://localhost:8000/docs`.
 
@@ -308,6 +320,8 @@ Services:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama daemon URL (read by `OllamaBackend` and `Gemma4Backend`) |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./localforge.db` | SQLite database connection URL (WAL mode enabled) |
+| `CORS_ALLOW_ORIGINS` | `localhost` / `127.0.0.1` | Comma-separated allowed CORS origins |
 | `DEFAULT_MODEL` | `gemma4:26b` | Model used when none specified |
 | `LOG_LEVEL` | `info` | Uvicorn log level |
 
@@ -336,10 +350,5 @@ The `Gemma4Backend` auto-selects based on `psutil.virtual_memory()` at startup.
 
 ## Known Issues / TODOs
 
-- `DEFAULT_MODEL` and `LOG_LEVEL` env vars are set in docker-compose but not read by the code
-- Default `gemma4:26b` (~16 GB) on a 24 GB machine swaps heavily. `_select_variant()` picks 26b
-  for anything over 16 GB RAM, and `DEFAULT_MODEL` is hardcoded to 26b
-- The timings quoted in this document came from a dev machine whose Ollama turned out to be an
-  x86_64 build running under Rosetta, CPU only. Re-measure on a native arm64 Ollama with Metal
-- `/v1/chat/completions` has no tool calling, image input, JSON mode or `n` > 1 (all rejected with 400)
-- No authentication / API key layer
+- `/v1/chat/completions` does not support image inputs, `n` > 1, or `tool_choice` values other than `"auto"`/`"none"` (rejected with 400)
+- No authentication / API key layer or concurrency semaphore yet
