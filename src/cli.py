@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -23,6 +24,7 @@ import time
 import webbrowser
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import psutil
@@ -84,6 +86,175 @@ def _running_ollama_daemon() -> tuple[int, str] | None:
 
 def _is_rosetta_binary(arch_info: str | None) -> bool:
     return bool(arch_info and "x86_64" in arch_info and "arm64" not in arch_info)
+
+
+def _is_local_ollama_url(base_url: str) -> bool:
+    host = (urlparse(base_url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def _find_best_ollama_binary() -> str | None:
+    """
+    Find the best Ollama binary on the machine.
+    On Apple Silicon, prefers a native arm64 / universal binary over an Intel x86_64-only one.
+    """
+    candidates: list[str] = []
+    if platform.system() == "Darwin":
+        candidates.extend([
+            "/Applications/Ollama.app/Contents/Resources/ollama",
+            "/opt/homebrew/bin/ollama",
+            "/usr/local/bin/ollama",
+        ])
+    found_on_path = shutil.which("ollama")
+    if found_on_path:
+        candidates.append(found_on_path)
+
+    seen: set[str] = set()
+    existing: list[str] = []
+    for path in candidates:
+        if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+            continue
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        existing.append(path)
+
+    if not existing:
+        return None
+    if not _is_apple_silicon():
+        return existing[0]
+
+    for path in existing:
+        arch = _ollama_binary_arch(path)
+        if arch and not _is_rosetta_binary(arch):
+            return path
+    return existing[0]
+
+
+def _stop_ollama_daemon(pid: int, exe_path: str) -> None:
+    """Gracefully stop an existing Ollama daemon (including Homebrew launchd service if applicable)."""
+    if platform.system() == "Darwin" and ("Cellar" in exe_path or "homebrew" in exe_path.lower()):
+        brew = shutil.which("brew")
+        if brew:
+            subprocess.run([brew, "services", "stop", "ollama"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not psutil.pid_exists(pid):
+            return
+        time.sleep(0.15)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _spawn_ollama_daemon(binary_path: str, apple_silicon: bool) -> subprocess.Popen:
+    """Start `ollama serve` detached in the background, forcing native arm64 on Apple Silicon."""
+    cmd = ["arch", "-arm64", binary_path, "serve"] if apple_silicon else [binary_path, "serve"]
+    log_path = Path("/tmp/localforge-ollama.log")
+    log_file = open(log_path, "ab")
+    try:
+        return subprocess.Popen(
+            cmd,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    finally:
+        log_file.close()
+
+
+async def ensure_optimal_ollama(base_url: str | None = None, wait_seconds: float = 10.0) -> dict:
+    """
+    Ensure Ollama is running locally using the best native binary for this machine:
+      - If Ollama is pointed at a remote host, leaves it untouched.
+      - If running under Rosetta x86_64 on Apple Silicon and a native arm64 binary exists,
+        stops the x86_64 daemon and launches the native arm64 binary with `arch -arm64`.
+      - If Ollama isn't running locally, starts it automatically.
+    """
+    backend = OllamaBackend(base_url=base_url)
+    target_url = backend.base_url
+    try:
+        if not _is_local_ollama_url(target_url):
+            return {"action": "skipped", "message": f"Remote Ollama URL ({target_url}) — not auto-managed."}
+
+        apple_si = _is_apple_silicon()
+        best_bin = _find_best_ollama_binary()
+        running = _running_ollama_daemon() if platform.system() == "Darwin" else None
+        reachable = await backend.health_check()
+
+        # Case 1: Running under Rosetta x86_64 on Apple Silicon -> replace with native arm64
+        if apple_si and running is not None:
+            pid, daemon_exe = running
+            daemon_arch = _ollama_binary_arch(daemon_exe)
+            if _is_rosetta_binary(daemon_arch):
+                best_arch = _ollama_binary_arch(best_bin) if best_bin else None
+                if not best_bin or _is_rosetta_binary(best_arch):
+                    return {
+                        "action": "warn",
+                        "message": (
+                            f"Running Ollama (PID {pid}) is x86_64 (Rosetta), and no native arm64 Ollama binary was found. "
+                            "Install native Ollama from https://ollama.com/download."
+                        ),
+                    }
+                _stop_ollama_daemon(pid, daemon_exe)
+                _spawn_ollama_daemon(best_bin, apple_silicon=True)
+                ready = await _wait_for_ollama(backend, wait_seconds)
+                if ready:
+                    return {
+                        "action": "restarted_native",
+                        "binary": best_bin,
+                        "message": f"Switched Ollama from Rosetta x86_64 (PID {pid}) to native arm64 ({best_bin}) — Apple Metal GPU enabled.",
+                    }
+                return {
+                    "action": "failed",
+                    "binary": best_bin,
+                    "message": f"Started native arm64 Ollama ({best_bin}) but it did not respond within {wait_seconds:.0f}s (check /tmp/localforge-ollama.log).",
+                }
+
+        # Case 2: Already reachable (and not Rosetta)
+        if reachable:
+            return {"action": "already_running", "message": f"Ollama already running natively at {target_url}."}
+
+        # Case 3: Not running -> start the best binary automatically
+        if not best_bin:
+            return {
+                "action": "missing",
+                "message": "Ollama is not installed. Install it from https://ollama.com/download.",
+            }
+
+        best_arch = _ollama_binary_arch(best_bin) if apple_si else None
+        use_arm64 = apple_si and not _is_rosetta_binary(best_arch)
+        _spawn_ollama_daemon(best_bin, apple_silicon=use_arm64)
+        ready = await _wait_for_ollama(backend, wait_seconds)
+        if ready:
+            mode = "native arm64" if use_arm64 else platform.machine()
+            return {
+                "action": "started",
+                "binary": best_bin,
+                "message": f"Started Ollama ({mode}) at {target_url} using {best_bin}.",
+            }
+        return {
+            "action": "failed",
+            "binary": best_bin,
+            "message": f"Started Ollama ({best_bin}) but it did not respond within {wait_seconds:.0f}s (check /tmp/localforge-ollama.log).",
+        }
+    finally:
+        await backend.close()
+
+
+async def _wait_for_ollama(backend: OllamaBackend, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if await backend.health_check():
+            return True
+        await asyncio.sleep(0.3)
+    return False
 
 
 async def run_doctor_checks(base_url: str | None = None) -> dict:
@@ -264,7 +435,16 @@ def _color(text: str, code: str) -> str:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    fix_result = None
+    if args.fix:
+        fix_result = asyncio.run(ensure_optimal_ollama(base_url=args.ollama_url))
+        if not args.json:
+            prefix = _color("[fix] ", "36;1")
+            print(f"\n{prefix} {fix_result['message']}")
+
     report = asyncio.run(run_doctor_checks(base_url=args.ollama_url))
+    if fix_result is not None:
+        report["fix"] = fix_result
     if args.json:
         print(json.dumps(report, indent=2))
         return 1 if report["overall"] == "fail" else 0
@@ -284,9 +464,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if report["overall"] == "ok":
         print(_color("Everything looks good! Run: localforge serve --open\n", "32"))
     elif report["overall"] == "warn":
-        print(_color("Ready with warnings above. Run: localforge serve --open\n", "33"))
+        print(_color("Ready with warnings above. Run: localforge doctor --fix (or localforge serve --open)\n", "33"))
     else:
-        print(_color("Fix the [fail] items above before starting localforge.\n", "31"))
+        print(_color("Fix the [fail] items above (or try: localforge doctor --fix).\n", "31"))
     return 1 if report["overall"] == "fail" else 0
 
 
@@ -297,6 +477,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         os.environ["DEFAULT_MODEL"] = args.model
     if args.log_level:
         os.environ["LOG_LEVEL"] = args.log_level.upper()
+
+    if not args.no_auto_ollama:
+        result = asyncio.run(ensure_optimal_ollama())
+        if result["action"] in ("started", "restarted_native"):
+            print(_color("[ok]  ", "32;1") + f" {result['message']}")
+        elif result["action"] in ("warn", "failed", "missing"):
+            print(_color("[warn]", "33;1") + f" {result['message']}")
 
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
     base = f"http://{display_host}:{args.port}"
@@ -412,6 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="Check hardware, native arm64/GPU, Ollama, and pulled models")
     p_doc.add_argument("--ollama-url", default=None, help="Override Ollama URL")
+    p_doc.add_argument("--fix", action="store_true", help="Auto-start Ollama or switch a Rosetta x86_64 daemon to native arm64")
     p_doc.add_argument("--json", action="store_true", help="Output JSON report")
     p_doc.set_defaults(func=_cmd_doctor)
 
@@ -421,6 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--reload", action="store_true", help="Enable auto-reload for development")
     p_srv.add_argument("--model", default=None, help="Set DEFAULT_MODEL for this session")
     p_srv.add_argument("--log-level", default=None, help="Logging level (INFO, DEBUG, WARNING)")
+    p_srv.add_argument("--no-auto-ollama", action="store_true", help="Do not auto-start or restart local Ollama")
     p_srv.add_argument("--open", action="store_true", help="Open http://127.0.0.1:<port>/ui in your browser")
     p_srv.set_defaults(func=_cmd_serve)
 

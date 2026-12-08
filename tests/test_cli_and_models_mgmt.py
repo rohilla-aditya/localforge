@@ -256,3 +256,48 @@ def test_cli_stats_json_uses_isolated_db(tmp_path, monkeypatch, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["total_requests"] == 0
     assert out["window_hours"] == 24
+
+
+async def test_ensure_optimal_ollama_replaces_rosetta_daemon_with_native_arm64(monkeypatch):
+    stopped = []
+    spawned = []
+
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli, "_is_apple_silicon", lambda: True)
+    monkeypatch.setattr(cli, "_find_best_ollama_binary", lambda: "/usr/local/bin/ollama")
+    monkeypatch.setattr(
+        cli, "_running_ollama_daemon", lambda: (23635, "/usr/local/Cellar/ollama/0.20.4/bin/ollama")
+    )
+    monkeypatch.setattr(
+        cli,
+        "_ollama_binary_arch",
+        lambda path: "Mach-O 64-bit executable x86_64" if "Cellar" in path else "Mach-O universal [x86_64] [arm64]",
+    )
+    monkeypatch.setattr(cli, "_stop_ollama_daemon", lambda pid, exe: stopped.append((pid, exe)))
+    monkeypatch.setattr(cli, "_spawn_ollama_daemon", lambda path, apple_silicon: spawned.append((path, apple_silicon)))
+    monkeypatch.setattr(OllamaBackend, "health_check", AsyncMock(return_value=True))
+
+    res = await cli.ensure_optimal_ollama(base_url="http://localhost:11434")
+    assert res["action"] == "restarted_native"
+    assert stopped == [(23635, "/usr/local/Cellar/ollama/0.20.4/bin/ollama")]
+    assert spawned == [("/usr/local/bin/ollama", True)]
+
+
+async def test_ensure_optimal_ollama_starts_when_down_and_skips_remote(monkeypatch):
+    spawned = []
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli, "_is_apple_silicon", lambda: True)
+    monkeypatch.setattr(cli, "_find_best_ollama_binary", lambda: "/usr/local/bin/ollama")
+    monkeypatch.setattr(cli, "_running_ollama_daemon", lambda: None)
+    monkeypatch.setattr(cli, "_ollama_binary_arch", lambda path: "Mach-O 64-bit executable arm64")
+    monkeypatch.setattr(cli, "_spawn_ollama_daemon", lambda path, apple_silicon: spawned.append((path, apple_silicon)))
+    monkeypatch.setattr(OllamaBackend, "health_check", AsyncMock(side_effect=[False, True]))
+
+    # Local stopped -> starts native arm64
+    res = await cli.ensure_optimal_ollama(base_url="http://127.0.0.1:11434")
+    assert res["action"] == "started"
+    assert spawned == [("/usr/local/bin/ollama", True)]
+
+    # Remote URL -> untouched
+    res_remote = await cli.ensure_optimal_ollama(base_url="http://ollama:11434")
+    assert res_remote["action"] == "skipped"
