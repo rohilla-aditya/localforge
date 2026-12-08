@@ -141,6 +141,7 @@ error event inside a 200 stream.
 | OpenAI | `openai_compat.py` | `POST /v1/chat/completions`, `POST /v1/embeddings` (schemas in `src/models/openai.py`) |
 | Apps | `apps.py` | `POST /v1/apps/summarize`, `POST /v1/apps/embeddings`, `POST /v1/apps/code` |
 | Arena | `arena.py` | `POST /v1/arena/runs`, `POST /v1/arena/runs/stream`, `GET/DELETE /v1/arena/runs/{id}`, `GET /v1/arena/leaderboard`, `GET /v1/arena/rubric` |
+| Observability | `stats.py` | `GET /v1/stats/summary`, `GET /v1/stats/logs`, `GET /v1/system` (plus static `/ui` mounted in `main.py`) |
 
 ### `src/apps/` — High-Level App Layer
 Thin wrappers around `InferenceEngine` that add prompt engineering and response shaping:
@@ -210,6 +211,10 @@ other migration tooling — destructive schema changes need a manual step.
 | POST | `/v1/arena/runs` | Run candidate models sequentially, score blindly with a judge model, persist to SQLite |
 | POST | `/v1/arena/runs/stream` | SSE-streamed Arena run (`run_start`, `candidate_*`, `judge_*`, `run_complete`) |
 | GET | `/v1/arena/leaderboard` | Aggregated model quality scores, win rates, and decode speed across runs |
+| GET | `/v1/stats/summary` | Aggregated KPIs, p50/p95 TTFT & latency, per-model breakdown, recent series |
+| GET | `/v1/stats/logs` | Paginated, filterable request log (`model`, `endpoint`, `status`) |
+| GET | `/v1/system` | Host RAM/arch, backend health, and loaded Ollama models with GPU VRAM % (`/api/ps`) |
+| GET | `/ui` | Zero-build HTML/CSS/JS Observability Dashboard, Live Arena & Leaderboard |
 
 Full interactive docs at `http://localhost:8000/docs`.
 

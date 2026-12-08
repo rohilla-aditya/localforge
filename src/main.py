@@ -3,14 +3,17 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from src.engine.engine import InferenceEngine
 from src.db.logger import close_db, init_db
-from src.api import health, inference, apps, openai_compat, arena
+from src.api import health, inference, apps, openai_compat, arena, stats
 from src.api.request_log import RequestLogMiddleware, flush_pending_writes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
@@ -62,11 +65,21 @@ app.include_router(inference.router)
 app.include_router(apps.router)
 app.include_router(openai_compat.router)
 app.include_router(arena.router)
+app.include_router(stats.router)
 
 app.add_exception_handler(openai_compat.OpenAIError, openai_compat.openai_error_handler)
 app.add_exception_handler(RequestValidationError, openai_compat.validation_error_handler)
 
+_UI_DIR = Path(__file__).resolve().parent / "ui"
+app.mount("/ui/static", StaticFiles(directory=_UI_DIR / "static"), name="ui-static")
+
+
+@app.get("/ui", include_in_schema=False)
+@app.get("/ui/", include_in_schema=False)
+async def ui_index() -> FileResponse:
+    return FileResponse(_UI_DIR / "index.html", media_type="text/html")
+
 
 @app.get("/")
 async def root():
-    return {"service": "localforge", "version": "0.1.0", "docs": "/docs"}
+    return {"service": "localforge", "version": "0.1.0", "docs": "/docs", "ui": "/ui"}

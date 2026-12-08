@@ -54,7 +54,7 @@ curl -s localhost:8000/v1/inference -H 'Content-Type: application/json' \
   -d '{"prompt": "Explain KV-cache in one sentence.", "think": false}' | jq .text
 ```
 
-Interactive API docs are at http://localhost:8000/docs.
+Interactive API docs are at http://localhost:8000/docs, and the built-in **Observability & LLM Arena UI** is at http://localhost:8000/ui.
 
 ### With Docker Compose
 
@@ -93,6 +93,10 @@ or a smaller model instead.
 | POST | `/v1/arena/runs` | LLM-as-a-Judge Arena: run & blindly score multiple models |
 | POST | `/v1/arena/runs/stream` | Stream an Arena run live over SSE |
 | GET | `/v1/arena/leaderboard` | Persistent model quality & speed leaderboard across runs |
+| GET | `/v1/stats/summary` | Aggregated request KPIs, p50/p95 TTFT, and per-model latency breakdown |
+| GET | `/v1/stats/logs` | Paginated, filterable view of `requestlog` |
+| GET | `/v1/system` | Host RAM, backend health, and loaded Ollama models (RAM vs. VRAM) |
+| GET | `/ui` | Built-in zero-build Observability Dashboard, LLM Arena & Leaderboard UI |
 | GET | `/v1/models` | List models across all backends (also in OpenAI's format) |
 | GET | `/health` | Backend health |
 
@@ -366,12 +370,13 @@ uv venv && uv pip install -e ".[dev]"
 
 ```
 src/
-├── api/          HTTP routes and the request-logging middleware
-├── apps/         Summarizer, code assistant, embeddings
+├── api/          HTTP routes, stats/system APIs, and request-logging middleware
+├── apps/         Summarizer, code assistant, embeddings, LLM-as-a-Judge Arena
 ├── backends/     Ollama, Gemma 4 and HuggingFace adapters
-├── db/           SQLite request log
+├── db/           SQLite request log and Arena persistence
 ├── engine/       Model routing
 ├── models/       Request and response schemas
+├── ui/           Zero-build Observability & Arena web app (/ui)
 └── main.py       App entry point
 ```
 
@@ -387,7 +392,7 @@ src/
 - [x] OpenAI-compatible `POST /v1/chat/completions`
 - [x] Tool calling, `stop` sequences, JSON/schema mode, and `POST /v1/embeddings`
 - [x] LLM-as-a-Judge local Arena (`POST /v1/arena/runs` + leaderboard)
-- [ ] Zero-build `/ui` observability dashboard & Arena frontend
+- [x] Zero-build `/ui` observability dashboard & Arena frontend
 - [ ] `/readyz` readiness check and keeping models loaded between requests
 - [ ] API-key authentication
 - [ ] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment

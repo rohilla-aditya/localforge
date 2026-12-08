@@ -268,6 +268,29 @@ class OllamaBackend(Backend):
         except Exception:
             return False
 
+    async def list_running_models(self) -> list[dict]:
+        """Query Ollama /api/ps for currently loaded models and their RAM/VRAM allocation."""
+        client = await self._get_client()
+        try:
+            response = await client.get("/api/ps", timeout=5.0)
+            response.raise_for_status()
+            data = response.json()
+        except Exception:
+            return []
+        running = []
+        for m in data.get("models", []):
+            size = m.get("size") or 0
+            vram = m.get("size_vram") or 0
+            gpu_pct = round((vram / size) * 100, 1) if size else 0.0
+            running.append({
+                "name": m.get("name", ""),
+                "size_gb": round(size / (1024**3), 2),
+                "vram_gb": round(vram / (1024**3), 2),
+                "gpu_percent": gpu_pct,
+                "expires_at": m.get("expires_at"),
+            })
+        return running
+
     async def pull_model(self, model: str, insecure: bool = False) -> None:
         """Pull a model from the Ollama registry. Streams progress logs."""
         client = await self._get_client()
