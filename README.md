@@ -1,12 +1,19 @@
 # localforge
 
+**Your Day-1 local AI workbench — set up, understand, and benchmark open-source LLMs on your Mac or Linux laptop.**
+
 [![tests](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml/badge.svg)](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml)
 
-A local-first inference server. One FastAPI service in front of the models on your own machine,
-including Ollama, HuggingFace Transformers and **Gemma 4** (the default). It gives them all one HTTP API and
-logs every request (tokens, latency, time to first token, tokens/sec) to SQLite.
+One lightweight FastAPI service in front of the models on your own machine (Ollama, HuggingFace Transformers, and **Gemma 4**). It gives every local model one OpenAI-compatible HTTP API, automatically verifies native GPU acceleration, logs real `Load / Prefill / Decode` metrics to SQLite, and ships a zero-build `/ui` workbench with a **Playground**, **Observability Dashboard**, and **Blind LLM-as-a-Judge Arena**.
 
 No cloud, no API keys, no data leaving your machine.
+
+## Your first 5 minutes with local AI
+
+1. **Make sure your GPU is actually on:** `uv run localforge doctor --fix` checks your RAM, catches Rosetta `x86_64` Ollama on Apple Silicon (~10× slower), and starts native `arm64` Metal automatically.
+2. **Start the workbench:** `uv run localforge serve --open` launches the API and opens `http://localhost:8000/ui` — click **⬇ Models** to see which models fit your RAM and pull them with live progress.
+3. **See how LLM inference really works:** Send a prompt in **Playground**, then open **Observability** to inspect real **Load**, **Prefill**, **Decode**, **TTFT**, and **GPU VRAM %** (explained with diagrams in [How local inference works](#how-local-inference-works-load-prefill--decode)).
+4. **Pick the best model & plug in your tools:** Compare 2+ models blindly in the **LLM Arena** (plotting Quality vs. `tok/s`), then click **⚡ Connect** for ready-to-paste Python OpenAI SDK, `curl`, Continue, Cline, and Open WebUI configs.
 
 ## What it's for
 
@@ -107,8 +114,8 @@ Interactive API docs are at http://localhost:8000/docs, and the built-in **Playg
 
 | Command | What it does |
 |---------|--------------|
-| `localforge doctor` | Checks RAM, native Apple Silicon `arm64` vs. Rosetta, Ollama reachability, GPU VRAM offload, and pulled models (`--json` supported) |
-| `localforge serve [--port 8000] [--model ...] [--open]` | Starts localforge and optionally opens `/ui` in your browser |
+| `localforge doctor [--fix]` | Checks RAM, native Apple Silicon `arm64` vs. Rosetta, Ollama reachability, GPU VRAM offload, and pulled models (`--fix` auto-switches to native `arm64`, `--json` supported) |
+| `localforge serve [--port 8000] [--model ...] [--open]` | Auto-starts native Ollama, starts localforge, and optionally opens `/ui` in your browser |
 | `localforge stats [--hours 24]` | Prints per-model `tok/s`, TTFT, and latency table from SQLite |
 | `localforge models` | Lists pulled models and hardware-fit recommendations |
 
