@@ -346,6 +346,17 @@ class OllamaBackend(Backend):
             raise self._timeout_error(e) from e
         self._raise_for_status(response, model)
 
+    async def delete_model(self, model: str) -> None:
+        """Remove a downloaded model from local Ollama storage to reclaim disk space."""
+        client = await self._get_client()
+        try:
+            response = await client.request("DELETE", "/api/delete", json={"name": model})
+        except httpx.ConnectError as e:
+            raise self._connection_error(e) from e
+        except httpx.TimeoutException as e:
+            raise self._timeout_error(e) from e
+        self._raise_for_status(response, model)
+
     # ------------------------------------------------------------------
     # Chat API (/api/chat) — preferred for Gemma 4 and instruction-tuned models
     # ------------------------------------------------------------------

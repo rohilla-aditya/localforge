@@ -157,8 +157,13 @@ async function refreshSystem() {
     healthPill.innerHTML = `<span class="dot ${ok ? "dot-ok" : "dot-err"}"></span>${ok ? "Ready" : "Degraded"} (${activeCount}/${Object.keys(sys.backends || {}).length})`;
 
     const h = sys.host || {};
+    const chipPrefix = h.chip ? `${h.chip} · ` : "";
     document.getElementById("ram-pill").textContent =
-      `RAM ${h.available_ram_gb ?? "?"}/${h.total_ram_gb ?? "?"} GB free (${h.arch || ""})`;
+      `${chipPrefix}${h.available_ram_gb ?? "?"}/${h.total_ram_gb ?? "?"} GB RAM`;
+
+    const modelsBtn = document.getElementById("open-models-btn");
+    const upgCount = sys.upgrades_available || 0;
+    modelsBtn.textContent = upgCount > 0 ? `⬇ Models (${upgCount} ↑)` : "⬇ Models";
 
     state.loadedModels = sys.loaded_models || [];
     const loadedEl = document.getElementById("loaded-models");
@@ -205,6 +210,82 @@ async function refreshModels() {
   const datalist = document.getElementById("available-models-datalist");
   datalist.innerHTML = state.availableModels.map((m) => `<option value="${esc(m)}"></option>`).join("");
   renderCandidateChips();
+  await renderFirstRunCard();
+}
+
+async function renderFirstRunCard() {
+  const el = document.getElementById("pg-first-run");
+  if (!el) return;
+  if (state.pulledCount > 0) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  try {
+    const rec = await apiJson("/v1/models/recommended");
+    const stack = (rec.starter_stack || []).filter((m) => !m.pulled);
+    if (!stack.length) {
+      el.classList.add("hidden");
+      return;
+    }
+    const hw = rec.hardware || {};
+    const totalGb = stack.reduce((acc, m) => acc + (m.disk_gb || 0), 0).toFixed(1);
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="card-header" style="margin-bottom:0">
+        <h4>Welcome! No local models downloaded yet</h4>
+        <button type="button" class="btn btn-ghost btn-sm" id="fr-dismiss">Dismiss</button>
+      </div>
+      <div class="text-sm muted">
+        Detected <strong>${esc(hw.chip || hw.arch || "your machine")}</strong> · ${esc(hw.total_ram_gb)} GB RAM · ${esc(hw.free_disk_gb)} GB free disk.
+        Select starter models below — nothing downloads without your permission:
+      </div>
+      <div class="first-run-checks">
+        ${stack
+          .map(
+            (m) => `
+          <label class="first-run-item">
+            <input type="checkbox" class="fr-check" value="${esc(m.id)}" data-gb="${m.disk_gb}" ${m.fits_disk ? "checked" : ""} />
+            <span class="mono" style="font-weight:600">${esc(m.id)}</span>
+            <span class="badge badge-muted">${esc(m.size_label)}</span>
+            <span class="muted">${esc(m.description)}</span>
+          </label>
+        `
+          )
+          .join("")}
+      </div>
+      <div class="toolbar-group">
+        <button type="button" class="btn btn-primary btn-sm" id="fr-download-btn">⬇ Download Selected (~${totalGb} GB)</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="fr-browse-btn">Browse All Models</button>
+      </div>
+    `;
+
+    el.querySelector("#fr-dismiss").addEventListener("click", () => el.classList.add("hidden"));
+    el.querySelector("#fr-browse-btn").addEventListener("click", () => {
+      openModal("models-modal");
+      refreshModelManager();
+    });
+    el.querySelectorAll(".fr-check").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const checked = Array.from(el.querySelectorAll(".fr-check:checked"));
+        const gb = checked.reduce((acc, c) => acc + Number(c.dataset.gb || 0), 0).toFixed(1);
+        const btn = el.querySelector("#fr-download-btn");
+        btn.disabled = checked.length === 0;
+        btn.textContent = `⬇ Download Selected (~${gb} GB)`;
+      });
+    });
+    el.querySelector("#fr-download-btn").addEventListener("click", async () => {
+      const selected = Array.from(el.querySelectorAll(".fr-check:checked")).map((c) => c.value);
+      if (!selected.length) return;
+      openModal("models-modal");
+      await refreshModelManager();
+      for (const m of selected) {
+        await startModelPull(m);
+      }
+    });
+  } catch {
+    el.classList.add("hidden");
+  }
 }
 
 // ── Tab 1: Playground ───────────────────────────────────────────────────────
@@ -439,18 +520,63 @@ async function refreshModelManager() {
   }
 
   const recList = document.getElementById("recommended-models-list");
+  const upgSec = document.getElementById("upgrades-section");
+  const upgList = document.getElementById("upgrades-list");
+  const aliasesGrid = document.getElementById("aliases-grid");
   try {
     const data = await apiJson("/v1/models/recommended");
+    const hw = data.hardware || {};
     document.getElementById("models-ram-subtitle").textContent =
-      `Detected ${data.total_ram_gb} GB RAM · recommended default: ${data.recommended_default}`;
+      `${hw.chip || hw.arch || "Host"} · ${data.total_ram_gb} GB RAM · ${data.free_disk_gb ?? "?"} GB free disk · catalog v${data.catalog_version || "1"}`;
+
+    // Render available upgrades
+    const upgrades = data.upgrades || [];
+    if (upgrades.length) {
+      upgSec.classList.remove("hidden");
+      upgList.innerHTML = upgrades
+        .map(
+          (u) => `
+          <div class="model-rec-row upgrade-row">
+            <div class="model-rec-info">
+              <div class="model-rec-title">
+                <span>${esc(u.current_model)} → ${esc(u.suggested_model)}</span>
+                <span class="badge badge-accent">${esc(u.size_label)}</span>
+              </div>
+              <div class="model-rec-desc">${esc(u.reason)}</div>
+            </div>
+            <div class="model-rec-actions">
+              <button type="button" class="btn btn-primary btn-sm pull-btn" data-model="${esc(u.suggested_model)}">⬇ Pull Upgrade</button>
+            </div>
+          </div>
+        `
+        )
+        .join("");
+      upgList.querySelectorAll(".pull-btn").forEach((btn) => {
+        btn.addEventListener("click", () => startModelPull(btn.dataset.model));
+      });
+    } else {
+      upgSec.classList.add("hidden");
+    }
+
+    // Render role aliases
+    const aliases = data.aliases || {};
+    aliasesGrid.innerHTML = Object.entries(aliases)
+      .map(([role, target]) => `<span class="pill pill-mono"><strong>${esc(role)}</strong> → ${esc(target)}</span>`)
+      .join("");
+
     recList.innerHTML = (data.models || [])
       .map((m) => {
-        const fitBadge = m.fits_ram
-          ? `<span class="badge badge-ok">Fits RAM</span>`
-          : `<span class="badge badge-warn">Needs ${m.min_ram_gb} GB+</span>`;
+        const fitBadge = !m.fits_ram
+          ? `<span class="badge badge-warn">Needs ${m.min_ram_gb} GB+</span>`
+          : !m.fits_disk && !m.pulled
+            ? `<span class="badge badge-warn">Low Disk</span>`
+            : `<span class="badge badge-ok">Fits Hardware</span>`;
         const recBadge = m.recommended ? `<span class="badge badge-accent">Starter Pick</span>` : "";
         const action = m.pulled
-          ? `<span class="badge badge-ok">✓ Pulled</span>`
+          ? `<div class="model-rec-actions">
+               <span class="badge badge-ok">✓ Pulled</span>
+               <button type="button" class="btn btn-ghost btn-sm del-model-btn" data-model="${esc(m.id)}" title="Delete from Ollama to reclaim disk">🗑</button>
+             </div>`
           : `<button type="button" class="btn btn-secondary btn-sm pull-btn" data-model="${esc(m.id)}">⬇ Pull</button>`;
         return `
           <div class="model-rec-row">
@@ -471,6 +597,20 @@ async function refreshModelManager() {
 
     recList.querySelectorAll(".pull-btn").forEach((btn) => {
       btn.addEventListener("click", () => startModelPull(btn.dataset.model));
+    });
+    recList.querySelectorAll(".del-model-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const model = btn.dataset.model;
+        if (!window.confirm(`Remove ${model} from local Ollama storage to reclaim disk space?`)) return;
+        btn.disabled = true;
+        try {
+          await apiJson(`/v1/models/${encodeURIComponent(model)}`, { method: "DELETE" });
+          await Promise.all([refreshModels(), refreshModelManager()]);
+        } catch (err) {
+          alert(`Failed to delete ${model}: ${err.message}`);
+          btn.disabled = false;
+        }
+      });
     });
   } catch (err) {
     recList.innerHTML = `<div class="form-error">Failed to load recommendations: ${esc(err.message)}</div>`;
@@ -539,6 +679,27 @@ function initModelManagerControls() {
     if (!val) return;
     input.value = "";
     startModelPull(val);
+  });
+
+  document.getElementById("refresh-catalog-btn").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+    try {
+      const res = await apiJson("/v1/models/catalog/refresh", { method: "POST" });
+      btn.textContent = `✓ v${res.catalog_version}`;
+      await refreshModelManager();
+      setTimeout(() => {
+        btn.textContent = "↻ Check Newer Models";
+        btn.disabled = false;
+      }, 2000);
+    } catch (err) {
+      btn.textContent = "Offline / Failed";
+      setTimeout(() => {
+        btn.textContent = "↻ Check Newer Models";
+        btn.disabled = false;
+      }, 2000);
+    }
   });
 }
 

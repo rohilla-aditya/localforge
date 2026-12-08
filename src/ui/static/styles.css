@@ -584,6 +584,32 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .model-rec-info { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .model-rec-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--mono); font-weight: 600; font-size: 13px; }
 .model-rec-desc { font-size: 12px; color: var(--muted); }
+.model-rec-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+.upgrade-row {
+  border-color: rgba(108, 140, 255, 0.45);
+  background: linear-gradient(135deg, var(--bg), var(--accent-soft));
+}
+
+.first-run-card {
+  margin: 14px 18px 0;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: linear-gradient(135deg, var(--surface-2), var(--accent-soft));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.first-run-card h4 { margin: 0; font-size: 14px; }
+.first-run-checks { display: flex; flex-direction: column; gap: 6px; }
+.first-run-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
 
 .connect-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
 .connect-tabs .chip-btn.active {

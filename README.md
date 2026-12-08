@@ -3,6 +3,7 @@
 **Your Day-1 local AI workbench — set up, understand, and benchmark open-source LLMs on your Mac or Linux laptop.**
 
 [![tests](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml/badge.svg)](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 One lightweight FastAPI service in front of the models on your own machine (Ollama, HuggingFace Transformers, and **Gemma 4**). It gives every local model one OpenAI-compatible HTTP API, automatically verifies native GPU acceleration, logs real `Load / Prefill / Decode` metrics to SQLite, and ships a zero-build `/ui` workbench with a **Playground**, **Observability Dashboard**, and **Blind LLM-as-a-Judge Arena**.
 
@@ -82,6 +83,15 @@ Local AI tools generally fall into two layers:
 
 You need macOS or Linux, [Ollama](https://ollama.com/), Python 3.11+ and [uv](https://github.com/astral-sh/uv).
 
+### Option 1: Try immediately with `uvx` (no `git clone`)
+
+```bash
+uvx --from git+https://github.com/rohilla-aditya/localforge localforge init
+uvx --from git+https://github.com/rohilla-aditya/localforge localforge serve --open
+```
+
+### Option 2: Clone for local development
+
 ```bash
 git clone https://github.com/rohilla-aditya/localforge.git
 cd localforge
@@ -90,12 +100,26 @@ cd localforge
 uv sync --extra dev
 # add --extra ml for HuggingFace models and sentence-transformers embeddings (pulls torch, ~2 GB)
 
-# 2. Check your hardware, native arm64/GPU setup, Ollama, and pulled models
-uv run localforge doctor
+# 2. Profile your hardware & download right-sized starter models (asks explicit permission first)
+uv run localforge init
 
-# 3. Start the server and open the built-in /ui workbench
+# 3. Start the server (auto-enables native arm64 GPU) and open /ui
 uv run localforge serve --open
 ```
+
+### Evergreen model upgrades & role aliases
+
+Open-source models improve every few months. `localforge` ships an offline-first model catalog (`src/catalog/models.json`) with hardware tiers and upgrade lineage, plus stable **role aliases** (`general`, `code`, `fast`, `reasoning`, `embed`) so your scripts and editor plugins never hardcode stale model tags:
+
+```bash
+# Check if newer open-source models fit your RAM & disk (opt-in --refresh fetches latest catalog)
+uv run localforge upgrade --check --refresh
+
+# Download upgrades with explicit permission, optionally benchmark old vs. new in the Arena, and update aliases
+uv run localforge upgrade --benchmark
+```
+
+Point Continue, Cline, or your Python OpenAI SDK at `"model": "code"` or `"model": "general"` once — when you confirm an upgrade, every connected tool uses the newer model automatically.
 
 Inside **http://localhost:8000/ui**, you can:
 - Click **⬇ Models** to pull hardware-recommended starter models (e.g. `gemma4:12b` + `ollama/qwen2.5:7b`) with live download progress — or run `bash scripts/setup_gemma4.sh` from the terminal.
@@ -114,10 +138,12 @@ Interactive API docs are at http://localhost:8000/docs, and the built-in **Playg
 
 | Command | What it does |
 |---------|--------------|
+| `localforge init [--minimal] [--yes]` | Profiles chip/RAM/disk, shows recommended starter models + GB size, and downloads only with your explicit permission |
+| `localforge upgrade [--check] [--refresh] [--benchmark]` | Finds newer fitting models that supersede installed ones, downloads with permission, benchmarks old vs. new in the Arena, and updates role aliases |
 | `localforge doctor [--fix]` | Checks RAM, native Apple Silicon `arm64` vs. Rosetta, Ollama reachability, GPU VRAM offload, and pulled models (`--fix` auto-switches to native `arm64`, `--json` supported) |
 | `localforge serve [--port 8000] [--model ...] [--open]` | Auto-starts native Ollama, starts localforge, and optionally opens `/ui` in your browser |
 | `localforge stats [--hours 24]` | Prints per-model `tok/s`, TTFT, and latency table from SQLite |
-| `localforge models` | Lists pulled models and hardware-fit recommendations |
+| `localforge models` | Lists pulled models, available upgrades, active role aliases, and hardware-fit recommendations |
 
 ### With Docker Compose
 
@@ -159,9 +185,12 @@ When `"model"` is omitted (or set to `"auto"`), localforge checks `DEFAULT_MODEL
 | GET | `/v1/system` | Host RAM, backend health, and loaded Ollama models (RAM vs. VRAM) |
 | GET | `/ui` | Built-in zero-build Observability Dashboard, LLM Arena & Leaderboard UI |
 | GET | `/v1/models` | List models across all backends (also in OpenAI's format) |
-| GET | `/v1/models/recommended` | Hardware-tailored model recommendations with RAM-fit and pulled status |
+| GET | `/v1/models/recommended` | Hardware-tailored catalog recommendations, starter stack, upgrades, and role aliases |
+| POST | `/v1/models/catalog/refresh` | Opt-in fetch of the latest open-source model catalog JSON |
+| GET / PUT | `/v1/models/aliases` | Inspect or pin role aliases (`general`, `code`, `fast`, `reasoning`, `embed`) |
 | POST | `/v1/models/pull` | Pull a model into Ollama with live SSE download progress |
 | POST | `/v1/models/unload` | Evict a loaded model from Ollama RAM/VRAM (`keep_alive: 0`) |
+| DELETE | `/v1/models/{model_id}` | Remove a downloaded model from local Ollama storage |
 | GET | `/health` | Backend health |
 
 ### From OpenAI SDKs and tools
@@ -491,6 +520,7 @@ src/
 - [x] Zero-build `/ui` Playground, Observability Dashboard, Model Manager & Arena frontend
 - [x] `localforge` CLI (`doctor`, `serve`, `stats`, `models`) & smart RAM-aware default model
 - [x] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment
+- [x] Hardware-aware evergreen model catalog (`models.json`), consent-first `localforge init` & `localforge upgrade`, and role aliases
 - [ ] Apple Silicon `mlx/` backend (`mlx-lm`) for MLX vs. Ollama Arena benchmarking
 - [ ] Vision (`image_url`) support and batch JSONL eval suites in the Arena
 - [ ] `/readyz` readiness check and concurrency limiter (`MAX_CONCURRENT_REQUESTS`)

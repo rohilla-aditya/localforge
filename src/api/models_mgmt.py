@@ -1,132 +1,123 @@
-"""Model lifecycle & hardware-aware recommendations: pull (SSE), unload (VRAM), recommended catalog."""
+"""Model lifecycle, hardware-aware catalog recommendations, upgrades, aliases, pull/unload/delete."""
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from typing import Optional
 
-import psutil
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.api.inference import http_error
-from src.backends.gemma4 import select_variant_for_ram
+from src.catalog.registry import (
+    ROLE_ALIASES,
+    load_aliases,
+    recommend_for_hardware,
+    refresh_catalog,
+    save_aliases,
+)
+from src.hardware import HardwareProfile, classify_tier, detect_hardware
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/models", tags=["models"])
 
 
-@dataclass(frozen=True)
-class ModelCatalogEntry:
-    id: str
-    ollama_name: str
-    size_label: str
-    min_ram_gb: int
-    category: str  # chat | code | reasoning | embedding
-    description: str
-
-
-RECOMMENDED_CATALOG: tuple[ModelCatalogEntry, ...] = (
-    ModelCatalogEntry(
-        id="gemma4:e4b",
-        ollama_name="gemma4:e4b",
-        size_label="~4 GB",
-        min_ram_gb=8,
-        category="chat",
-        description="Fast Gemma 4 variant with reasoning & Indic support — great for 8 GB laptops.",
-    ),
-    ModelCatalogEntry(
-        id="gemma4:12b",
-        ollama_name="gemma4:12b",
-        size_label="~8 GB",
-        min_ram_gb=12,
-        category="chat",
-        description="Balanced Gemma 4 default for 16–24 GB MacBooks and Linux workstations.",
-    ),
-    ModelCatalogEntry(
-        id="gemma4:26b",
-        ollama_name="gemma4:26b",
-        size_label="~16 GB",
-        min_ram_gb=32,
-        category="reasoning",
-        description="High-quality Gemma 4 MoE (~3.8B active params) — strong Arena judge on 32 GB+ RAM.",
-    ),
-    ModelCatalogEntry(
-        id="ollama/qwen2.5:7b",
-        ollama_name="qwen2.5:7b",
-        size_label="~4.7 GB",
-        min_ram_gb=12,
-        category="code",
-        description="Fast coding & general chat model — ideal Arena opponent alongside Gemma 4.",
-    ),
-    ModelCatalogEntry(
-        id="ollama/llama3.2:3b",
-        ollama_name="llama3.2:3b",
-        size_label="~2.0 GB",
-        min_ram_gb=8,
-        category="chat",
-        description="Ultra-fast lightweight model — great Arena opponent for 8 GB machines.",
-    ),
-    ModelCatalogEntry(
-        id="ollama/deepseek-r1:8b",
-        ollama_name="deepseek-r1:8b",
-        size_label="~4.9 GB",
-        min_ram_gb=12,
-        category="reasoning",
-        description="Open-weights reasoning specialist — fun head-to-head against Gemma 4 thinking.",
-    ),
-    ModelCatalogEntry(
-        id="ollama/nomic-embed-text",
-        ollama_name="nomic-embed-text",
-        size_label="~0.3 GB",
-        min_ram_gb=4,
-        category="embedding",
-        description="Fast local embeddings for /v1/embeddings and RAG without installing PyTorch.",
-    ),
-)
-
-
 class ModelActionRequest(BaseModel):
-    model: str = Field(..., min_length=1, description="Model name, e.g. 'gemma4:12b' or 'ollama/qwen2.5:7b'")
+    model: str = Field(..., min_length=1, description="Model name, e.g. 'gemma4:12b' or 'ollama/qwen3:8b'")
 
 
-def build_recommendations(ram_gb: float, pulled_ids: set[str]) -> list[dict]:
-    """Annotate the recommended catalog with hardware fit, pulled status, and starter picks."""
-    primary_gemma = select_variant_for_ram(ram_gb).value
-    arena_opponent = "ollama/qwen2.5:7b" if ram_gb >= 12 else "ollama/llama3.2:3b"
-    pulled_bare = {pid.removeprefix("ollama/") for pid in pulled_ids}
+class CatalogRefreshRequest(BaseModel):
+    url: Optional[str] = Field(default=None, description="Optional override catalog JSON URL")
 
-    items = []
-    for entry in RECOMMENDED_CATALOG:
-        is_pulled = entry.id in pulled_ids or entry.ollama_name in pulled_bare
-        items.append({
-            "id": entry.id,
-            "ollama_name": entry.ollama_name,
-            "size_label": entry.size_label,
-            "min_ram_gb": entry.min_ram_gb,
-            "category": entry.category,
-            "description": entry.description,
-            "fits_ram": ram_gb >= entry.min_ram_gb,
-            "pulled": is_pulled,
-            "recommended": entry.id in (primary_gemma, arena_opponent),
-        })
-    return items
+
+class AliasesUpdateRequest(BaseModel):
+    aliases: dict[str, str] = Field(..., description=f"Role aliases mapping ({', '.join(ROLE_ALIASES)})")
+
+
+def build_recommendations(ram_gb: float, pulled_ids: set[str], free_disk_gb: float = 100.0) -> list[dict]:
+    """Compatibility helper: return annotated catalog models for a given RAM/disk budget."""
+    profile = HardwareProfile(
+        platform="Unknown",
+        arch="unknown",
+        chip="unknown",
+        total_ram_gb=ram_gb,
+        available_ram_gb=ram_gb,
+        used_ram_percent=0.0,
+        free_disk_gb=free_disk_gb,
+        gpu_vendor=None,
+        gpu_name=None,
+        gpu_vram_gb=None,
+        tier=classify_tier(ram_gb),
+    )
+    return recommend_for_hardware(profile, pulled_ids)["models"]
 
 
 @router.get("/recommended")
 async def recommended_models(request: Request) -> dict:
-    """Return hardware-tailored model recommendations and whether each is already pulled."""
+    """Return hardware-tailored model recommendations, starter stack, upgrades, and role aliases."""
     engine = request.app.state.engine
-    ram_gb = round(psutil.virtual_memory().total / (1024**3), 1)
+    profile = detect_hardware()
     pulled = await engine.list_all_models()
     pulled_ids = {m.id for m in pulled}
+    return recommend_for_hardware(profile, pulled_ids)
+
+
+@router.post("/catalog/refresh")
+async def refresh_model_catalog(
+    request: Request,
+    body: Optional[CatalogRefreshRequest] = None,
+) -> dict:
+    """Explicit opt-in fetch of the latest open-source model catalog JSON."""
+    url = body.url if body else None
+    try:
+        catalog = await refresh_catalog(url=url)
+    except Exception as e:
+        logger.warning("Catalog refresh failed: %s", e)
+        raise HTTPException(status_code=502, detail=f"Failed to refresh model catalog: {e}") from e
+
+    engine = request.app.state.engine
+    profile = detect_hardware()
+    pulled_ids = {m.id for m in await engine.list_all_models()}
+    rec = recommend_for_hardware(profile, pulled_ids, catalog=catalog)
     return {
-        "total_ram_gb": ram_gb,
-        "recommended_default": select_variant_for_ram(ram_gb).value,
-        "models": build_recommendations(ram_gb, pulled_ids),
+        "refreshed": True,
+        "catalog_version": rec["catalog_version"],
+        "catalog_updated_at": rec["catalog_updated_at"],
+        "upgrades": rec["upgrades"],
+        "model_count": len(rec["models"]),
     }
+
+
+@router.get("/aliases")
+async def get_aliases(request: Request) -> dict:
+    """Return effective role aliases (general, code, fast, reasoning, embed) and user pins."""
+    engine = request.app.state.engine
+    profile = detect_hardware()
+    pulled_ids = {m.id for m in await engine.list_all_models()}
+    rec = recommend_for_hardware(profile, pulled_ids)
+    return {
+        "effective": rec["aliases"],
+        "pinned": load_aliases(),
+        "supported_roles": list(ROLE_ALIASES),
+    }
+
+
+@router.put("/aliases")
+async def update_aliases(body: AliasesUpdateRequest, request: Request) -> dict:
+    """Persist user-pinned role aliases in ~/.localforge/config.json."""
+    unknown = [k for k in body.aliases if k not in ROLE_ALIASES]
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown alias role(s): {', '.join(unknown)}. Valid roles: {', '.join(ROLE_ALIASES)}.",
+        )
+    pinned = save_aliases(body.aliases)
+    engine = request.app.state.engine
+    pulled_ids = {m.id for m in await engine.list_all_models()}
+    rec = recommend_for_hardware(detect_hardware(), pulled_ids)
+    return {"pinned": pinned, "effective": rec["aliases"]}
 
 
 def _strip_ollama_prefix(model: str) -> str:
@@ -135,7 +126,7 @@ def _strip_ollama_prefix(model: str) -> str:
 
 @router.post("/pull")
 async def pull_model(body: ModelActionRequest, request: Request) -> StreamingResponse:
-    """Pull a model into Ollama and stream progress over SSE."""
+    """Pull a model into Ollama and stream progress over SSE (only called on explicit user consent)."""
     engine = request.app.state.engine
     ollama = engine.backends.get("ollama") if hasattr(engine, "backends") else None
     if ollama is None or not hasattr(ollama, "pull_model_stream"):
@@ -173,3 +164,19 @@ async def unload_model(body: ModelActionRequest, request: Request) -> dict:
     except Exception as e:
         raise http_error(e) from e
     return {"unloaded": True, "model": body.model}
+
+
+@router.delete("/{model_id:path}")
+async def delete_model(model_id: str, request: Request) -> dict:
+    """Delete a downloaded Ollama model to reclaim SSD space."""
+    engine = request.app.state.engine
+    ollama = engine.backends.get("ollama") if hasattr(engine, "backends") else None
+    if ollama is None or not hasattr(ollama, "delete_model"):
+        raise HTTPException(status_code=503, detail="Ollama backend is not configured.")
+
+    bare = _strip_ollama_prefix(model_id)
+    try:
+        await ollama.delete_model(bare)
+    except Exception as e:
+        raise http_error(e) from e
+    return {"deleted": True, "model": model_id}

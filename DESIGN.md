@@ -142,7 +142,7 @@ error event inside a 200 stream.
 | Apps | `apps.py` | `POST /v1/apps/summarize`, `POST /v1/apps/embeddings`, `POST /v1/apps/code` |
 | Arena | `arena.py` | `POST /v1/arena/runs`, `POST /v1/arena/runs/stream`, `GET/DELETE /v1/arena/runs/{id}`, `GET /v1/arena/leaderboard`, `GET /v1/arena/rubric` |
 | Observability | `stats.py` | `GET /v1/stats/summary`, `GET /v1/stats/logs`, `GET /v1/system` (plus static `/ui` mounted in `main.py`) |
-| Model Lifecycle | `models_mgmt.py` | `GET /v1/models/recommended`, `POST /v1/models/pull` (SSE), `POST /v1/models/unload` |
+| Model Lifecycle | `models_mgmt.py` | `GET /v1/models/recommended`, `POST /v1/models/catalog/refresh`, `GET/PUT /v1/models/aliases`, `POST /v1/models/pull` (SSE), `POST /v1/models/unload`, `DELETE /v1/models/{model_id}` |
 
 ### `src/apps/` — High-Level App Layer
 Thin wrappers around `InferenceEngine` that add prompt engineering and response shaping:
@@ -153,6 +153,12 @@ Thin wrappers around `InferenceEngine` that add prompt engineering and response 
 | `embeddings.py` | Normalises input to list, calls `engine.embed()` |
 | `code_assistant.py` | Code-focused prompts for `explain` / `review` / `complete`, routes to engine |
 | `arena.py` | `ArenaRunner`: sequential candidate streaming, blind shuffled labels, JSON-schema LLM-as-a-Judge scoring, SQLite persistence (`src/db/arena.py`) |
+
+### `src/hardware.py` + `src/catalog/` — Hardware Profiler & Evergreen Model Registry
+- `detect_hardware()` inspects chip/CPU, total & free RAM, GPU vendor/VRAM (Apple Metal unified memory or `nvidia-smi`), and free SSD space at Ollama's storage path.
+- `src/catalog/models.json` is an offline-first, versioned catalog with `roles`, `disk_gb`, `min_ram_gb`, `quality_rank`, and `supersedes` upgrade lineage.
+- `refresh_catalog()` explicitly fetches an updated catalog only on user request (`localforge upgrade --refresh` or `/v1/models/catalog/refresh`) into `~/.localforge/catalog.json`.
+- Role aliases (`general`, `code`, `fast`, `reasoning`, `embed`) live in `~/.localforge/config.json` and resolve seamlessly in `InferenceEngine.resolve_model()`.
 
 ### `src/models/schemas.py` — Pydantic Models
 All request/response types live here. Notable defaults:

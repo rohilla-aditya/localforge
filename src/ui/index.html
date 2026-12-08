@@ -86,6 +86,7 @@
         </aside>
 
         <div class="card chat-shell">
+          <div id="pg-first-run" class="first-run-card hidden"></div>
           <div id="pg-messages" class="chat-messages">
             <div class="empty-hero">
               <h3>Chat privately with your local models</h3>
@@ -407,12 +408,15 @@
   <!-- ═══════════════════ MODAL: MODEL MANAGER ═══════════════════ -->
   <div class="modal-backdrop hidden" id="models-modal" role="dialog" aria-modal="true" aria-labelledby="models-modal-title">
     <div class="modal card">
-      <div class="card-header">
+      <div class="card-header wrap">
         <div>
           <h3 id="models-modal-title">Model Manager</h3>
           <span class="muted text-sm" id="models-ram-subtitle">Hardware-tailored recommendations</span>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="models-modal">✕</button>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-secondary btn-sm" id="refresh-catalog-btn" title="Explicitly fetch latest open-source model catalog from GitHub">↻ Check Newer Models</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="models-modal">✕</button>
+        </div>
       </div>
 
       <div class="stack">
@@ -421,9 +425,19 @@
           <div class="progress-track"><div class="progress-fill" id="pull-progress-fill"></div></div>
         </div>
 
+        <div id="upgrades-section" class="hidden">
+          <h4 class="section-label">Upgrades Available for Your Hardware</h4>
+          <div id="upgrades-list" class="stack-sm"></div>
+        </div>
+
         <div id="vram-loaded-section" class="hidden">
           <h4 class="section-label">Currently Loaded in RAM / VRAM</h4>
           <div id="vram-loaded-list" class="stack-sm"></div>
+        </div>
+
+        <div id="aliases-section">
+          <h4 class="section-label">Role Aliases <span class="muted" style="text-transform:none;font-weight:400">(use as <code>"model": "code"</code> or <code>"general"</code> for zero-code upgrades)</span></h4>
+          <div id="aliases-grid" class="chip-grid"></div>
         </div>
 
         <div>
@@ -432,7 +446,7 @@
         </div>
 
         <form id="custom-pull-form" class="inline-add">
-          <input id="custom-pull-input" type="text" placeholder="Pull any Ollama tag (e.g. mistral:7b, phi4)" required />
+          <input id="custom-pull-input" type="text" placeholder="Pull any Ollama tag (e.g. qwen3:8b, phi4)" required />
           <button type="submit" class="btn btn-primary btn-sm">⬇ Pull</button>
         </form>
       </div>

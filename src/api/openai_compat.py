@@ -356,7 +356,10 @@ async def _stream_events(
 @router.post("/embeddings", response_model=OpenAIEmbeddingResponse)
 async def create_embeddings(body: OpenAIEmbeddingRequest, request: Request) -> OpenAIEmbeddingResponse:
     engine = request.app.state.engine
-    routed_model = body.model
+    raw_model = body.model.strip()
+    if raw_model.lower() in ("embed", "auto") and hasattr(engine, "resolve_model"):
+        raw_model = await engine.resolve_model("embed")
+    routed_model = raw_model
     if not routed_model.startswith(("hf/", "huggingface/", "ollama/")):
         routed_model = f"hf/{routed_model}"
 
