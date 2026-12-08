@@ -68,11 +68,16 @@ class InferenceEngine:
             ids = [m.id for m in pulled]
             if preferred in ids:
                 return preferred
+            # Prefer pulled Gemma 4 variants that fit within this machine's RAM tier
+            allowed_gemma = _fitting_gemma_variants(preferred)
             for mid in ids:
-                if mid.startswith("gemma4"):
+                if mid in allowed_gemma:
                     return mid
+            # Next prefer any pulled non-embedding chat model that fits comfortably
             for mid in ids:
                 low = mid.lower()
+                if mid.startswith("gemma4:") and mid not in allowed_gemma:
+                    continue
                 if not any(tok in low for tok in ("embed", "minilm", "bge-")):
                     return mid
             return ids[0]
@@ -297,6 +302,14 @@ class InferenceEngine:
             if b is backend:
                 return name
         return "unknown"
+
+
+def _fitting_gemma_variants(preferred: str) -> set[str]:
+    """Gemma 4 variants at or below the machine's RAM-recommended tier."""
+    tiers = ["gemma4:e4b", "gemma4:12b", "gemma4:26b"]
+    if preferred in tiers:
+        return set(tiers[: tiers.index(preferred) + 1])
+    return {preferred}
 
 
 def _optional_kwargs(**kwargs) -> dict:

@@ -62,8 +62,9 @@ async def test_resolve_model_priority_order(monkeypatch):
     ])
     assert await engine.resolve_model("auto") == "gemma4:e4b"
 
-    # 5. Auto skips embedding models and picks first pulled chat model
+    # 5. Auto skips oversized gemma4:26b on a 12b-tier machine and picks fitting chat model
     engine.list_all_models = AsyncMock(return_value=[
+        ModelInfo(id="gemma4:26b", backend="gemma4"),
         ModelInfo(id="ollama/nomic-embed-text", backend="ollama"),
         ModelInfo(id="ollama/qwen2.5:7b", backend="ollama"),
     ])

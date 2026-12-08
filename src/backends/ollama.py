@@ -79,7 +79,6 @@ class OllamaBackend(Backend):
             **(extra or {}),
             "temperature": temperature,
             "num_predict": max_tokens,
-            "num_gpu": 99,  # offload all layers to GPU (Metal on Apple Silicon)
         }
         if stop:
             opts["stop"] = list(stop)
