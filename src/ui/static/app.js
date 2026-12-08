@@ -4,6 +4,7 @@ const state = {
   availableModels: [],
   pulledCount: 0,
   defaultModel: "gemma4:12b",
+  aliases: {},
   loadedModels: [],
   selectedCandidates: new Set(),
   rubric: [],
@@ -16,6 +17,14 @@ const state = {
   pgHistory: [],
   liveCards: new Map(),
   activeSnippet: "python",
+};
+
+const MODE_DESCRIPTIONS = {
+  auto: "Best for your hardware",
+  general: "Everyday chat",
+  code: "Coding & review",
+  fast: "Fastest replies",
+  reasoning: "Deep thinking",
 };
 
 const SAMPLES = {
@@ -182,23 +191,73 @@ async function refreshSystem() {
   }
 }
 
+function populateModelSelect(selectEl, customEl, defaultVal) {
+  const prev = selectEl.value || defaultVal;
+  const aliasOptions = Object.entries(MODE_DESCRIPTIONS).map(([mode, desc]) => {
+    const target = mode === "auto" ? state.defaultModel : state.aliases[mode];
+    const suffix = target ? ` (→ ${target})` : "";
+    return `<option value="${esc(mode)}">${esc(mode)} — ${esc(desc)}${esc(suffix)}</option>`;
+  });
+
+  const installedOptions = state.availableModels.map(
+    (m) => `<option value="${esc(m)}">${esc(m)}</option>`
+  );
+
+  selectEl.innerHTML = `
+    <optgroup label="Modes (Role Aliases)">
+      ${aliasOptions.join("")}
+    </optgroup>
+    <optgroup label="Installed Models">
+      ${installedOptions.join("")}
+    </optgroup>
+    <option value="__custom__">Custom model name…</option>
+  `;
+
+  const validValues = new Set([...Object.keys(MODE_DESCRIPTIONS), ...state.availableModels, "__custom__"]);
+  if (validValues.has(prev)) {
+    selectEl.value = prev;
+  } else {
+    selectEl.value = defaultVal;
+  }
+  if (customEl) {
+    customEl.classList.toggle("hidden", selectEl.value !== "__custom__");
+  }
+}
+
+function getSelectedModel(selectId, customId) {
+  const sel = document.getElementById(selectId);
+  if (sel.value === "__custom__") {
+    return document.getElementById(customId).value.trim() || "auto";
+  }
+  return sel.value || "auto";
+}
+
 async function refreshModels() {
   try {
-    const data = await apiJson("/v1/models");
+    const [data, aliasData] = await Promise.all([
+      apiJson("/v1/models"),
+      apiJson("/v1/models/aliases").catch(() => ({ effective: {} })),
+    ]);
     const ids = (data.models || []).map((m) => m.id);
     state.pulledCount = ids.length;
-    state.availableModels = ids.length ? ids : ["gemma4:e4b", "gemma4:12b", "ollama/qwen2.5:7b"];
+    state.availableModels = ids.length ? ids : ["gemma4:e4b", "gemma4:12b", "ollama/qwen3:8b"];
+    state.aliases = aliasData.effective || {};
   } catch {
     state.pulledCount = 0;
-    state.availableModels = ["gemma4:e4b", "gemma4:12b", "ollama/qwen2.5:7b"];
+    state.availableModels = ["gemma4:e4b", "gemma4:12b", "ollama/qwen3:8b"];
+    state.aliases = {};
   }
 
-  // Update smart defaults if inputs are still set to "auto"
-  const pgModel = document.getElementById("pg-model");
-  const arenaJudge = document.getElementById("arena-judge");
-  const smartDefault = state.pulledCount > 0 ? state.defaultModel : "auto";
-  if (pgModel.value === "auto" && smartDefault !== "auto") pgModel.value = smartDefault;
-  if (arenaJudge.value === "auto" && smartDefault !== "auto") arenaJudge.value = smartDefault;
+  populateModelSelect(
+    document.getElementById("pg-model"),
+    document.getElementById("pg-model-custom"),
+    "auto"
+  );
+  populateModelSelect(
+    document.getElementById("arena-judge"),
+    document.getElementById("arena-judge-custom"),
+    state.pulledCount > 0 ? state.defaultModel : "auto"
+  );
 
   // Toggle "need 2 models" callout in Arena
   document.getElementById("arena-need-models").classList.toggle("hidden", state.pulledCount >= 2);
@@ -207,8 +266,6 @@ async function refreshModels() {
     state.availableModels.slice(0, 2).forEach((m) => state.selectedCandidates.add(m));
   }
 
-  const datalist = document.getElementById("available-models-datalist");
-  datalist.innerHTML = state.availableModels.map((m) => `<option value="${esc(m)}"></option>`).join("");
   renderCandidateChips();
   await renderFirstRunCard();
 }
@@ -321,7 +378,7 @@ async function sendPlaygroundMessage(e) {
   const text = inputEl.value.trim();
   if (!text) return;
 
-  const model = document.getElementById("pg-model").value.trim() || "auto";
+  const model = getSelectedModel("pg-model", "pg-model-custom");
   const system = document.getElementById("pg-system").value.trim();
   const thinkVal = document.getElementById("pg-think").value;
   const temperature = Number(document.getElementById("pg-temp").value);
@@ -449,6 +506,12 @@ async function sendPlaygroundMessage(e) {
 function initPlaygroundControls() {
   const form = document.getElementById("pg-form");
   const input = document.getElementById("pg-input");
+  const pgSelect = document.getElementById("pg-model");
+  const pgCustom = document.getElementById("pg-model-custom");
+  pgSelect.addEventListener("change", () => {
+    pgCustom.classList.toggle("hidden", pgSelect.value !== "__custom__");
+    if (pgSelect.value === "__custom__") pgCustom.focus();
+  });
   form.addEventListener("submit", sendPlaygroundMessage);
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -1181,7 +1244,7 @@ async function runArenaStream(e) {
 
   const prompt = document.getElementById("arena-prompt").value.trim();
   const candidates = Array.from(state.selectedCandidates);
-  const judgeModel = document.getElementById("arena-judge").value.trim() || "auto";
+  const judgeModel = getSelectedModel("arena-judge", "arena-judge-custom");
 
   if (candidates.length < 2) {
     showArenaError("Select at least 2 candidate models to compare.");
@@ -1376,6 +1439,12 @@ async function loadArenaHistory() {
 }
 
 function initArenaControls() {
+  const judgeSelect = document.getElementById("arena-judge");
+  const judgeCustom = document.getElementById("arena-judge-custom");
+  judgeSelect.addEventListener("change", () => {
+    judgeCustom.classList.toggle("hidden", judgeSelect.value !== "__custom__");
+    if (judgeSelect.value === "__custom__") judgeCustom.focus();
+  });
   document.getElementById("arena-form").addEventListener("submit", runArenaStream);
   document.getElementById("arena-cancel-btn").addEventListener("click", () => state.arenaAbort?.abort());
   document.getElementById("arena-history-refresh").addEventListener("click", loadArenaHistory);

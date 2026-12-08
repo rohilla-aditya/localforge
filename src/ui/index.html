@@ -50,8 +50,11 @@
           </div>
 
           <div class="field">
-            <label for="pg-model">Model</label>
-            <input id="pg-model" list="available-models-datalist" value="auto" placeholder="auto (best pulled)" />
+            <label for="pg-model">Mode / Model</label>
+            <select id="pg-model">
+              <option value="auto">auto — Best for your hardware</option>
+            </select>
+            <input id="pg-model-custom" class="hidden" type="text" placeholder="Enter custom model (e.g. ollama/mistral:7b)" />
           </div>
 
           <div class="form-row-2">
@@ -147,8 +150,10 @@
 
               <div class="field">
                 <label for="arena-judge">Judge Model</label>
-                <input id="arena-judge" list="available-models-datalist" value="auto" required placeholder="auto (best pulled)" />
-                <datalist id="available-models-datalist"></datalist>
+                <select id="arena-judge">
+                  <option value="auto">auto — Best for your hardware</option>
+                </select>
+                <input id="arena-judge-custom" class="hidden" type="text" placeholder="Enter custom judge model" />
               </div>
 
               <details class="collapsible">
