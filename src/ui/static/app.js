@@ -45,6 +45,113 @@ function esc(val) {
     .replaceAll("'", "&#39;");
 }
 
+function renderInlineMarkdown(escapedLine) {
+  return escapedLine
+    .replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function renderMarkdown(rawText) {
+  const text = String(rawText ?? "");
+  if (!text.trim()) return "";
+
+  const segments = text.split(/(```[\s\S]*?```)/g);
+  const htmlParts = [];
+
+  for (const seg of segments) {
+    if (seg.startsWith("```") && seg.endsWith("```") && seg.length >= 6) {
+      const inner = seg.slice(3, -3);
+      const nl = inner.indexOf("\n");
+      const lang = nl >= 0 ? inner.slice(0, nl).trim() : "";
+      const code = nl >= 0 ? inner.slice(nl + 1).replace(/\n$/, "") : inner;
+      htmlParts.push(
+        `<div class="md-code-block">` +
+          `<div class="md-code-head"><span>${esc(lang || "code")}</span>` +
+          `<button type="button" class="chip-btn md-copy-btn">Copy</button></div>` +
+          `<pre><code>${esc(code)}</code></pre>` +
+        `</div>`
+      );
+      continue;
+    }
+
+    const lines = seg.split("\n");
+    let listTag = null;
+    let para = [];
+    const flushPara = () => {
+      if (para.length) {
+        htmlParts.push(`<p>${para.map((l) => renderInlineMarkdown(esc(l))).join("<br>")}</p>`);
+        para = [];
+      }
+    };
+    const closeList = () => {
+      if (listTag) {
+        htmlParts.push(`</${listTag}>`);
+        listTag = null;
+      }
+    };
+
+    for (const line of lines) {
+      const heading = line.match(/^\s*#{1,4}\s+(.*)$/);
+      const bullet = line.match(/^\s*[-*•]\s+(.*)$/);
+      const ordered = line.match(/^\s*\d+\.\s+(.*)$/);
+      if (heading) {
+        flushPara();
+        closeList();
+        htmlParts.push(`<h4 class="md-h">${renderInlineMarkdown(esc(heading[1]))}</h4>`);
+      } else if (bullet) {
+        flushPara();
+        if (listTag !== "ul") {
+          closeList();
+          htmlParts.push("<ul>");
+          listTag = "ul";
+        }
+        htmlParts.push(`<li>${renderInlineMarkdown(esc(bullet[1]))}</li>`);
+      } else if (ordered) {
+        flushPara();
+        if (listTag !== "ol") {
+          closeList();
+          htmlParts.push("<ol>");
+          listTag = "ol";
+        }
+        htmlParts.push(`<li>${renderInlineMarkdown(esc(ordered[1]))}</li>`);
+      } else if (!line.trim()) {
+        flushPara();
+        closeList();
+      } else {
+        closeList();
+        para.push(line);
+      }
+    }
+    flushPara();
+    closeList();
+  }
+
+  return htmlParts.join("");
+}
+
+function bindCodeCopyButtons(rootEl) {
+  rootEl.querySelectorAll(".md-copy-btn").forEach((btn) => {
+    if (btn.dataset.bound) return;
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", async () => {
+      const code = btn.closest(".md-code-block")?.querySelector("code")?.textContent || "";
+      try {
+        await navigator.clipboard.writeText(code);
+        btn.textContent = "✓ Copied";
+        setTimeout(() => (btn.textContent = "Copy"), 1400);
+      } catch {
+        btn.textContent = "Select";
+      }
+    });
+  });
+}
+
+function setMarkdownContent(el, text) {
+  el.classList.add("md-body");
+  el.innerHTML = renderMarkdown(text);
+  bindCodeCopyButtons(el);
+}
+
 function fmtMs(ms) {
   if (ms === null || ms === undefined) return "—";
   return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
@@ -193,9 +300,11 @@ async function refreshSystem() {
 
 function populateModelSelect(selectEl, customEl, defaultVal) {
   const prev = selectEl.value || defaultVal;
+  const pulledSet = new Set(state.pulledCount > 0 ? state.availableModels : []);
   const aliasOptions = Object.entries(MODE_DESCRIPTIONS).map(([mode, desc]) => {
     const target = mode === "auto" ? state.defaultModel : state.aliases[mode];
-    const suffix = target ? ` (→ ${target})` : "";
+    const notPulled = target && state.pulledCount > 0 && !pulledSet.has(target) ? " · not pulled" : "";
+    const suffix = target ? ` (→ ${target}${notPulled})` : "";
     return `<option value="${esc(mode)}">${esc(mode)} — ${esc(desc)}${esc(suffix)}</option>`;
   });
 
@@ -429,11 +538,16 @@ async function sendPlaygroundMessage(e) {
     });
     if (!res.ok) {
       let errMsg = `HTTP ${res.status}`;
+      let errCode = null;
       try {
         const j = await res.json();
         errMsg = j.error?.message || j.detail || errMsg;
+        errCode = j.error?.code || null;
       } catch {}
-      throw new Error(errMsg);
+      const err = new Error(errMsg);
+      err.status = res.status;
+      err.code = errCode;
+      throw err;
     }
 
     const reader = res.body.getReader();
@@ -475,7 +589,10 @@ async function sendPlaygroundMessage(e) {
     }
 
     const elapsedMs = performance.now() - start;
-    if (answer) state.pgHistory.push({ role: "assistant", content: answer });
+    if (answer) {
+      setMarkdownContent(bubble, answer);
+      state.pgHistory.push({ role: "assistant", content: answer });
+    }
     const parts = [resolvedModel];
     if (ttftMs !== null) parts.push(`TTFT ${fmtMs(ttftMs)}`);
     if (usage) {
@@ -491,8 +608,29 @@ async function sendPlaygroundMessage(e) {
     if (err.name === "AbortError") {
       metaEl.textContent = "Cancelled";
     } else {
-      bubble.textContent = `Error: ${err.message}`;
       bubble.style.color = "var(--red)";
+      const missingTarget = err.status === 404 || err.code === "model_not_found"
+        ? (state.aliases[model] || (model !== "auto" ? model : state.defaultModel))
+        : null;
+      if (missingTarget) {
+        bubble.innerHTML =
+          `<div>${esc(err.message)}</div>` +
+          `<div class="inline-pull-cta">` +
+            `<button type="button" class="btn btn-primary btn-sm quick-pull-btn">⬇ Pull ${esc(missingTarget)} now</button>` +
+            `<button type="button" class="btn btn-secondary btn-sm open-mm-btn">Open Model Manager</button>` +
+          `</div>`;
+        bubble.querySelector(".quick-pull-btn").addEventListener("click", async () => {
+          openModal("models-modal");
+          await refreshModelManager();
+          await startModelPull(missingTarget);
+        });
+        bubble.querySelector(".open-mm-btn").addEventListener("click", () => {
+          openModal("models-modal");
+          refreshModelManager();
+        });
+      } else {
+        bubble.textContent = `Error: ${err.message}`;
+      }
       metaEl.textContent = "Failed";
       state.pgHistory.pop(); // remove failed user turn from history
     }
@@ -609,6 +747,7 @@ async function refreshModelManager() {
             </div>
             <div class="model-rec-actions">
               <button type="button" class="btn btn-primary btn-sm pull-btn" data-model="${esc(u.suggested_model)}">⬇ Pull Upgrade</button>
+              <button type="button" class="btn btn-secondary btn-sm compare-upg-btn" data-old="${esc(u.current_model)}" data-new="${esc(u.suggested_model)}" title="Pre-load old vs. new in LLM Arena">⚔ Compare</button>
             </div>
           </div>
         `
@@ -617,15 +756,54 @@ async function refreshModelManager() {
       upgList.querySelectorAll(".pull-btn").forEach((btn) => {
         btn.addEventListener("click", () => startModelPull(btn.dataset.model));
       });
+      upgList.querySelectorAll(".compare-upg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.selectedCandidates = new Set([btn.dataset.old, btn.dataset.new]);
+          renderCandidateChips();
+          closeModal("models-modal");
+          document.querySelector('.tab[data-tab="arena"]')?.click();
+        });
+      });
     } else {
       upgSec.classList.add("hidden");
     }
 
-    // Render role aliases
+    // Render interactive Role Aliases
     const aliases = data.aliases || {};
+    const catalogIds = (data.models || []).map((m) => m.id);
+    const aliasChoices = Array.from(new Set([...state.availableModels, ...catalogIds]));
+    aliasesGrid.className = "alias-edit-grid";
     aliasesGrid.innerHTML = Object.entries(aliases)
-      .map(([role, target]) => `<span class="pill pill-mono"><strong>${esc(role)}</strong> → ${esc(target)}</span>`)
+      .map(([role, target]) => {
+        const opts = Array.from(new Set([target, ...aliasChoices]))
+          .map((id) => `<option value="${esc(id)}" ${id === target ? "selected" : ""}>${esc(id)}</option>`)
+          .join("");
+        return `
+          <div class="alias-edit-item">
+            <label for="alias-sel-${esc(role)}">${esc(role)}</label>
+            <select id="alias-sel-${esc(role)}" class="alias-select" data-role="${esc(role)}">${opts}</select>
+          </div>
+        `;
+      })
       .join("");
+    aliasesGrid.querySelectorAll(".alias-select").forEach((sel) => {
+      sel.addEventListener("change", async () => {
+        const updated = {};
+        aliasesGrid.querySelectorAll(".alias-select").forEach((s) => {
+          updated[s.dataset.role] = s.value;
+        });
+        try {
+          await apiJson("/v1/models/aliases", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ aliases: updated }),
+          });
+          await refreshModels();
+        } catch (err) {
+          alert(`Failed to update alias: ${err.message}`);
+        }
+      });
+    });
 
     recList.innerHTML = (data.models || [])
       .map((m) => {
@@ -1167,7 +1345,7 @@ function renderCompletedCandidateCard(c, winnerModel) {
 
   const bodyHtml = c.error
     ? `<div class="response-box" style="color:var(--red)">Error: ${esc(c.error)}</div>`
-    : `<div class="response-box">${esc(c.response_text || "(empty response)")}</div>`;
+    : `<div class="response-box md-body">${c.response_text ? renderMarkdown(c.response_text) : "(empty response)"}</div>`;
 
   const scoreKeys = Object.keys(c.scores || {});
   let scoresHtml = "";
@@ -1199,6 +1377,7 @@ function renderCompletedCandidateCard(c, winnerModel) {
     ${bodyHtml}
     ${scoresHtml}
   `;
+  bindCodeCopyButtons(card);
   return card;
 }
 
