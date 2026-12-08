@@ -16,16 +16,34 @@ No cloud, no API keys, no data leaving your machine.
   editor plugins and most agent frameworks can use your local models by changing one base URL.
 - **Building AI features without paying per token.** Prototype summarization, code review or RAG
   against a local model, then swap the model name when you're ready.
-- **Comparing local models.** Every request records real token counts, load time, prompt-processing
-  time and decode speed, so you can measure `gemma4:12b` against `qwen2.5:7b` against `gemma4:26b`
-  on your own hardware instead of guessing.
+- **Comparing & evaluating local models.** Every request records real token counts, load time,
+  prompt-processing time and decode speed to SQLite, visualized at `/ui`. Use the built-in **LLM-as-a-Judge
+  Arena** to test multiple models on the same prompt blindly and plot quality vs. tokens/sec on your own hardware.
 - **Watching a model reason.** Gemma 4 thinks before it answers. localforge streams that reasoning
   separately from the answer, and can turn it off when you just want speed.
 - **Multilingual and Indic-language work.** Gemma 4 handles Hindi and other Indic languages, and the
   default system prompt asks it to answer in the language it was asked in.
-- **Embeddings for search and RAG.** Generate sentence embeddings locally with sentence-transformers.
+- **Embeddings for search and RAG.** Generate embeddings locally via `/v1/embeddings` (Ollama or sentence-transformers).
 - **Learning how inference serving works.** The code is small and readable: routing, streaming,
   backpressure on disconnect, metrics, migrations. See [DESIGN.md](DESIGN.md).
+
+## Where localforge fits in the local LLM stack
+
+Local AI tools generally fall into two layers:
+
+- **Inference Runtimes** (*execute model weights on GPU/CPU*): **Ollama**, **llama.cpp**, **vLLM / SGLang**, **MLX-LM**
+- **Gateways, Control Planes & Frontends** (*sit in front of runtimes to unify APIs, add observability, evaluation, or UI*): **`localforge`**, **LiteLLM**, **LocalAI**, **Open WebUI**
+
+`localforge` is **not** a replacement for Ollama, `llama.cpp`, or vLLM — it sits in front of local runtimes (Ollama and HuggingFace today, extensible via `Backend` in `src/backends/base.py`) as a lightweight, zero-infra **local LLM workbench and control plane**:
+
+| Tool | Layer | Best used for |
+|------|-------|---------------|
+| **Ollama / llama.cpp / MLX-LM** | Inference runtime | Running GGUF / MLX weights fast on a laptop or workstation |
+| **vLLM / SGLang** | Inference runtime | High-concurrency production serving on NVIDIA/AMD GPU servers |
+| **LiteLLM** | Enterprise proxy | Multi-provider cloud + local routing, budgets, and RBAC (typically with Postgres + external tracing) |
+| **LocalAI** | All-in-one server | Multi-modal local OpenAI drop-in (text, image gen, audio/Whisper) |
+| **Open WebUI** | Consumer chat frontend | Full ChatGPT-style web app with user accounts, chat history, and document folders |
+| **`localforge`** | **Local gateway + eval workbench** | **Single-process OpenAI drop-in + zero-config SQLite latency/VRAM observability (`/ui`) + blind LLM-as-a-Judge Arena to benchmark open-source models on your own hardware** |
 
 ## Quick start
 
