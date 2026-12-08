@@ -49,9 +49,12 @@ Test multiple local models side-by-side on the same prompt and let a judge model
 
 ![localforge LLM-as-a-Judge Arena](docs/assets/ui_arena.png)
 
-### Quality vs. Speed Leaderboard & Playground
+### Quality vs. Speed Leaderboard, Model Manager & Playground
 <details>
-<summary>View Leaderboard and Playground screenshots</summary>
+<summary>View Leaderboard, Model Manager, and Playground screenshots</summary>
+
+**Model Manager — Hardware-aware recommendations, evergreen upgrades, and editable Role Aliases**
+![localforge Model Manager](docs/assets/ui_model_manager.png)
 
 **Leaderboard — Quality vs. Decode Speed**
 ![localforge Leaderboard](docs/assets/ui_leaderboard.png)
