@@ -70,6 +70,9 @@ _ADDED_COLUMNS = {
 
 async def init_db() -> None:
     """Create tables on startup and add any columns or indexes missing from older databases."""
+    # Ensure Arena SQLModel tables are registered in SQLModel.metadata before create_all().
+    import src.db.arena  # noqa: F401
+
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
         rows = await conn.execute(text("PRAGMA table_info(requestlog)"))

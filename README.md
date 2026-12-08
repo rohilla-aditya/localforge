@@ -90,6 +90,9 @@ or a smaller model instead.
 | POST | `/v1/apps/summarize` | Summarize text (prose or bullet points) |
 | POST | `/v1/apps/code` | Explain, review or complete code |
 | POST | `/v1/apps/embeddings` | Text embeddings (needs the `ml` extra) |
+| POST | `/v1/arena/runs` | LLM-as-a-Judge Arena: run & blindly score multiple models |
+| POST | `/v1/arena/runs/stream` | Stream an Arena run live over SSE |
+| GET | `/v1/arena/leaderboard` | Persistent model quality & speed leaderboard across runs |
 | GET | `/v1/models` | List models across all backends (also in OpenAI's format) |
 | GET | `/health` | Backend health |
 
@@ -252,6 +255,20 @@ curl -s localhost:8000/v1/apps/embeddings -H 'Content-Type: application/json' -d
 }'
 ```
 
+### LLM-as-a-Judge Arena
+
+Evaluate multiple local models on the same prompt and let a stronger local judge model score and rank them blindly (candidate names are hidden as `Candidate A`, `B`, ... in randomized order):
+
+```bash
+curl -s localhost:8000/v1/arena/runs -H 'Content-Type: application/json' -d '{
+  "prompt": "Explain KV-cache in two sentences.",
+  "candidates": ["gemma4:e4b", "gemma4:12b", "ollama/qwen2.5:7b"],
+  "judge_model": "gemma4:26b"
+}' | jq '{winner: .winner_model, summary: .judge_summary, ranking: [.candidates[] | {model, rank, overall_score, tps: .timings.decode_tps}]}'
+```
+
+Stream candidate generation and judging live with `POST /v1/arena/runs/stream`, inspect past runs via `GET /v1/arena/runs`, and query the aggregated quality + speed leaderboard at `GET /v1/arena/leaderboard`.
+
 ### Multilingual
 
 ```bash
@@ -369,7 +386,7 @@ src/
 - [x] Stream Gemma 4 thinking; real token counts and timings; log every request
 - [x] OpenAI-compatible `POST /v1/chat/completions`
 - [x] Tool calling, `stop` sequences, JSON/schema mode, and `POST /v1/embeddings`
-- [ ] LLM-as-a-Judge local Arena (`POST /v1/arena/runs` + leaderboard)
+- [x] LLM-as-a-Judge local Arena (`POST /v1/arena/runs` + leaderboard)
 - [ ] Zero-build `/ui` observability dashboard & Arena frontend
 - [ ] `/readyz` readiness check and keeping models loaded between requests
 - [ ] API-key authentication

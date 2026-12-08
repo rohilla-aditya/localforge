@@ -140,6 +140,7 @@ error event inside a 200 stream.
 | Inference | `inference.py` | `POST /v1/inference`, `POST /v1/inference/stream` |
 | OpenAI | `openai_compat.py` | `POST /v1/chat/completions`, `POST /v1/embeddings` (schemas in `src/models/openai.py`) |
 | Apps | `apps.py` | `POST /v1/apps/summarize`, `POST /v1/apps/embeddings`, `POST /v1/apps/code` |
+| Arena | `arena.py` | `POST /v1/arena/runs`, `POST /v1/arena/runs/stream`, `GET/DELETE /v1/arena/runs/{id}`, `GET /v1/arena/leaderboard`, `GET /v1/arena/rubric` |
 
 ### `src/apps/` — High-Level App Layer
 Thin wrappers around `InferenceEngine` that add prompt engineering and response shaping:
@@ -149,6 +150,7 @@ Thin wrappers around `InferenceEngine` that add prompt engineering and response 
 | `summarizer.py` | Builds summarization prompt, enforces word limit, supports bullet mode |
 | `embeddings.py` | Normalises input to list, calls `engine.embed()` |
 | `code_assistant.py` | Code-focused prompts for `explain` / `review` / `complete`, routes to engine |
+| `arena.py` | `ArenaRunner`: sequential candidate streaming, blind shuffled labels, JSON-schema LLM-as-a-Judge scoring, SQLite persistence (`src/db/arena.py`) |
 
 ### `src/models/schemas.py` — Pydantic Models
 All request/response types live here. Notable defaults:
@@ -205,6 +207,9 @@ other migration tooling — destructive schema changes need a manual step.
 | POST | `/v1/apps/summarize` | Summarization (prompt-engineered) |
 | POST | `/v1/apps/embeddings` | Text embeddings |
 | POST | `/v1/apps/code` | Code assistant (`task`: explain / review / complete) |
+| POST | `/v1/arena/runs` | Run candidate models sequentially, score blindly with a judge model, persist to SQLite |
+| POST | `/v1/arena/runs/stream` | SSE-streamed Arena run (`run_start`, `candidate_*`, `judge_*`, `run_complete`) |
+| GET | `/v1/arena/leaderboard` | Aggregated model quality scores, win rates, and decode speed across runs |
 
 Full interactive docs at `http://localhost:8000/docs`.
 
