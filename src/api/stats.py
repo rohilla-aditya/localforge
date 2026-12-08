@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import inspect
-import platform
 from typing import Literal, Optional
 
-import psutil
 from fastapi import APIRouter, Query, Request
 
+from src.catalog.registry import recommend_for_hardware
 from src.db import logger as db_logger
+from src.hardware import detect_hardware
 
 router = APIRouter(prefix="/v1", tags=["observability"])
 
@@ -89,18 +89,23 @@ async def system_status(request: Request) -> dict:
     if inspect.iscoroutinefunction(resolve_fn):
         default_model = await resolve_fn("auto")
 
-    vm = psutil.virtual_memory()
+    profile = detect_hardware()
+    pulled_ids: set[str] = set()
+    list_fn = getattr(engine, "list_all_models", None)
+    if inspect.iscoroutinefunction(list_fn):
+        try:
+            pulled_ids = {m.id for m in await list_fn()}
+        except Exception:
+            pulled_ids = set()
+    rec = recommend_for_hardware(profile, pulled_ids)
+
     return {
         "status": "ok" if any(backends.values()) else "degraded",
         "version": "0.1.0",
         "default_model": default_model,
-        "host": {
-            "platform": platform.system(),
-            "arch": platform.machine(),
-            "total_ram_gb": round(vm.total / (1024**3), 1),
-            "available_ram_gb": round(vm.available / (1024**3), 1),
-            "used_ram_percent": vm.percent,
-        },
+        "upgrades_available": len(rec["upgrades"]),
+        "catalog_version": rec["catalog_version"],
+        "host": profile.to_dict(),
         "backends": backends,
         "loaded_models": loaded_models,
     }

@@ -11,6 +11,8 @@ from src.backends.base import Backend, GenerationResult, GenerationStats, Stream
 from src.backends.ollama import OllamaBackend
 from src.backends.huggingface import HuggingFaceBackend
 from src.backends.gemma4 import Gemma4Backend
+from src.catalog.registry import ROLE_ALIASES, resolve_role_alias
+from src.hardware import detect_hardware
 from src.models.schemas import DEFAULT_MODEL, InferenceResponse, ModelInfo, Timings, UsageInfo
 
 logger = logging.getLogger(__name__)
@@ -45,14 +47,25 @@ class InferenceEngine:
 
     async def resolve_model(self, model: str | None) -> str:
         """
-        Resolve 'auto' (or empty) to a concrete model name:
-          1. DEFAULT_MODEL env var, if explicitly configured (and not 'auto')
-          2. Best already-pulled model (preferring the RAM-appropriate Gemma 4 variant,
-             then any pulled Gemma 4 variant, then the first pulled chat model)
-          3. RAM-selected Gemma 4 variant as fallback when nothing is pulled yet
+        Resolve 'auto' (or role aliases: 'general', 'code', 'fast', 'reasoning', 'embed')
+        to a concrete model name:
+          1. Role aliases resolve via ~/.localforge/config.json -> best pulled -> best fitting
+          2. 'auto' checks DEFAULT_MODEL env -> best pulled model fitting RAM -> RAM-selected Gemma 4
         """
-        if model and model.strip() and model.strip().lower() != "auto":
-            return model.strip()
+        cleaned = (model or "").strip()
+        lower = cleaned.lower()
+
+        if lower in ROLE_ALIASES:
+            try:
+                pulled_ids = {m.id for m in await self.list_all_models()}
+            except Exception:
+                pulled_ids = set()
+            resolved = resolve_role_alias(lower, pulled_ids, detect_hardware())
+            if resolved:
+                return resolved
+
+        if cleaned and lower != "auto":
+            return cleaned
 
         env_default = os.environ.get("DEFAULT_MODEL", "").strip()
         if env_default and env_default.lower() != "auto":

@@ -32,6 +32,14 @@ import psutil
 from src.api.models_mgmt import build_recommendations
 from src.backends.gemma4 import select_variant_for_ram
 from src.backends.ollama import OllamaBackend
+from src.catalog.registry import (
+    ROLE_ALIASES,
+    load_aliases,
+    recommend_for_hardware,
+    refresh_catalog,
+    save_aliases,
+)
+from src.hardware import detect_hardware
 
 
 @dataclass
@@ -552,40 +560,355 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _confirm(prompt: str, default: bool = False) -> bool:
+    """Ask the user for explicit interactive confirmation. Returns False on non-interactive stdin."""
+    suffix = " [Y/n] " if default else " [y/N] "
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(prompt + suffix).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if not answer:
+        return default
+    return answer in ("y", "yes")
+
+
+async def _pull_with_progress(backend: OllamaBackend, model_id: str) -> None:
+    bare = model_id.strip().removeprefix("ollama/")
+    last_line = ""
+    async for ev in backend.pull_model_stream(bare):
+        status = ev.get("status", "")
+        pct = ev.get("percent")
+        line = f"  [{bare}] {status} ({pct:.1f}%)" if pct is not None else f"  [{bare}] {status}"
+        if line != last_line:
+            print(f"\r{line:<74}", end="", flush=True)
+            last_line = line
+    print(f"\r  {_color('✓', '32;1')} Pulled {model_id:<64}")
+
+
+async def run_init_flow(
+    *,
+    base_url: str | None = None,
+    yes: bool = False,
+    minimal: bool = False,
+    confirm_fn=_confirm,
+) -> dict:
+    """
+    Consent-first Day-1 setup:
+      1. Ensure native Ollama is running.
+      2. Profile hardware (chip, RAM, GPU, free disk).
+      3. Show recommended starter models + exact download size and ask explicit permission.
+      4. Pull approved models and save default role aliases.
+    """
+    ollama_status = await ensure_optimal_ollama(base_url=base_url)
+    profile = detect_hardware()
+
+    backend = OllamaBackend(base_url=base_url)
+    try:
+        reachable = await backend.health_check()
+        if not reachable:
+            return {
+                "status": "error",
+                "message": f"Ollama is not reachable at {backend.base_url}. Install or start Ollama first.",
+                "hardware": profile.to_dict(),
+                "pulled": [],
+            }
+
+        existing_models = await backend.list_models()
+        pulled_ids = {m.id for m in existing_models}
+        rec = recommend_for_hardware(profile, pulled_ids)
+
+        desired = rec["starter_stack"][:1] if minimal else rec["starter_stack"]
+        to_pull = [m for m in desired if not m["pulled"]]
+
+        if not to_pull:
+            return {
+                "status": "already_ready",
+                "message": "Recommended starter stack is already installed!",
+                "hardware": profile.to_dict(),
+                "starter_stack": [m["id"] for m in desired],
+                "pulled": [],
+            }
+
+        total_gb = round(sum(m["disk_gb"] for m in to_pull), 1)
+        insufficient_disk = profile.free_disk_gb > 0 and profile.free_disk_gb < (total_gb + 2.0)
+
+        print(_color("\nlocalforge init — Day-1 Local AI Setup", "1"))
+        print("─" * 64)
+        gpu_label = profile.gpu_name or "CPU"
+        print(
+            f"Hardware : {profile.chip} · {profile.total_ram_gb} GB RAM · "
+            f"{profile.free_disk_gb} GB free disk · {gpu_label} (tier: {profile.tier})"
+        )
+        print(f"Catalog  : v{rec['catalog_version']}")
+        print(f"\nRecommended starter models ({len(to_pull)} to download · ~{total_gb} GB total):")
+        for i, m in enumerate(to_pull, start=1):
+            print(f"  {i}. {m['id']:<22} ({m['size_label']:<8})  {m['description']}")
+
+        if insufficient_disk:
+            print(
+                _color(
+                    f"\n[warn] Only {profile.free_disk_gb} GB free disk — need ~{total_gb + 2.0:.1f} GB "
+                    "(including 2 GB headroom). Free up space or re-run with --minimal.\n",
+                    "33;1",
+                )
+            )
+            return {
+                "status": "insufficient_disk",
+                "message": f"Insufficient free disk ({profile.free_disk_gb} GB free, need ~{total_gb + 2.0:.1f} GB).",
+                "hardware": profile.to_dict(),
+                "pulled": [],
+            }
+
+        approved = yes or confirm_fn(f"\nDownload {len(to_pull)} model(s) (~{total_gb} GB) into Ollama now?", False)
+        if not approved:
+            print("Skipped downloads. No models were downloaded.")
+            return {
+                "status": "declined",
+                "message": "User declined model download.",
+                "hardware": profile.to_dict(),
+                "pulled": [],
+            }
+
+        downloaded: list[str] = []
+        for m in to_pull:
+            await _pull_with_progress(backend, m["id"])
+            downloaded.append(m["id"])
+
+        # Pin sensible default role aliases for downloaded starter stack
+        aliases = load_aliases()
+        for m in desired:
+            if "general" in m["roles"] and "general" not in aliases:
+                aliases["general"] = m["id"]
+            if "code" in m["roles"] and "code" not in aliases:
+                aliases["code"] = m["id"]
+        if aliases:
+            save_aliases(aliases)
+
+        return {
+            "status": "ok",
+            "ollama_setup": ollama_status,
+            "hardware": profile.to_dict(),
+            "pulled": downloaded,
+            "aliases": aliases,
+        }
+    finally:
+        await backend.close()
+
+
+async def run_upgrade_flow(
+    *,
+    base_url: str | None = None,
+    check_only: bool = False,
+    refresh: bool = False,
+    yes: bool = False,
+    benchmark: bool = False,
+    remove_old: bool = False,
+    confirm_fn=_confirm,
+) -> dict:
+    """
+    Check for newer open-source models that supersede installed models and fit this hardware.
+    Downloads and removals ALWAYS require explicit confirmation (or --yes / --remove-old).
+    """
+    if refresh:
+        await refresh_catalog()
+
+    profile = detect_hardware()
+    backend = OllamaBackend(base_url=base_url)
+    try:
+        pulled = await backend.list_models()
+        pulled_ids = {m.id for m in pulled}
+        rec = recommend_for_hardware(profile, pulled_ids)
+        upgrades = rec["upgrades"]
+
+        report = {
+            "catalog_version": rec["catalog_version"],
+            "hardware": profile.to_dict(),
+            "upgrades": upgrades,
+            "upgraded": [],
+            "removed": [],
+        }
+        if check_only or not upgrades:
+            return report
+
+        for upg in upgrades:
+            old_model = upg["current_model"]
+            new_model = upg["suggested_model"]
+            if not upg["fits_disk"]:
+                print(
+                    _color(
+                        f"[warn] Skipping {new_model} ({upg['size_label']}): not enough free disk ({profile.free_disk_gb} GB free).",
+                        "33;1",
+                    )
+                )
+                continue
+
+            print(f"\nUpgrade available: {old_model} → {_color(new_model, '36;1')} ({upg['size_label']})")
+            print(f"  {upg['reason']}")
+            approved = yes or confirm_fn(f"Download {new_model} ({upg['size_label']}) now?", False)
+            if not approved:
+                print(f"  Skipped {new_model}.")
+                continue
+
+            await _pull_with_progress(backend, new_model)
+            report["upgraded"].append({"from": old_model, "to": new_model})
+
+            # Optional quick blind Arena proof (old vs new)
+            if benchmark:
+                await _run_upgrade_benchmark(old_model, new_model)
+
+            # Update role aliases pointing to old_model (or matching roles)
+            aliases = load_aliases()
+            for role in ROLE_ALIASES:
+                if aliases.get(role) == old_model or (role in upg["roles"] and role not in aliases):
+                    aliases[role] = new_model
+            save_aliases(aliases)
+            print(f"  Updated role aliases to use {new_model}.")
+
+            should_remove = remove_old or confirm_fn(
+                f"Remove older model {old_model} from Ollama to reclaim disk space?", False
+            )
+            if should_remove:
+                await backend.delete_model(old_model.removeprefix("ollama/"))
+                report["removed"].append(old_model)
+                print(f"  Removed {old_model}.")
+
+        return report
+    finally:
+        await backend.close()
+
+
+async def _run_upgrade_benchmark(old_model: str, new_model: str) -> None:
+    """Run a quick blind Arena head-to-head between the old and newly downloaded model."""
+    from src.apps.arena import ArenaRunner
+    from src.db import logger as db_logger
+    from src.engine.engine import InferenceEngine
+    from src.models.arena import ArenaRunRequest
+
+    print(f"  Running quick blind Arena benchmark: {old_model} vs {new_model}…")
+    await db_logger.init_db()
+    engine = InferenceEngine()
+    try:
+        runner = ArenaRunner(engine)
+        res = await runner.run(ArenaRunRequest(
+            prompt="Explain the difference between TCP and UDP in 3 concise bullet points.",
+            candidates=[old_model, new_model],
+            judge_model=new_model,
+            max_tokens=200,
+            think=False,
+            judge_think=False,
+        ))
+        print(f"  Arena winner: {_color(str(res.winner_model), '32;1')}")
+        for c in res.candidates:
+            tps = c.timings.decode_tps if c.timings else None
+            print(f"    #{c.rank or '-'} {c.model:<24} score={c.overall_score}/10  tok/s={tps or '—'}")
+    except Exception as e:
+        print(f"  [warn] Benchmark skipped: {e}")
+    finally:
+        await engine.shutdown()
+        await db_logger.close_db()
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    result = asyncio.run(run_init_flow(
+        base_url=args.ollama_url,
+        yes=args.yes,
+        minimal=args.minimal,
+    ))
+    if result["status"] == "error":
+        print(_color(f"\n[fail] {result['message']}\n", "31;1"))
+        return 1
+    if result["status"] == "already_ready":
+        print(_color(f"\n[ok]   {result['message']} Run: localforge serve --open\n", "32;1"))
+        return 0
+    if result["status"] == "ok":
+        print(_color("\nSetup complete! Run: localforge serve --open\n", "32;1"))
+        return 0
+    return 0
+
+
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    try:
+        result = asyncio.run(run_upgrade_flow(
+            base_url=args.ollama_url,
+            check_only=args.check or args.json,
+            refresh=args.refresh,
+            yes=args.yes,
+            benchmark=args.benchmark,
+            remove_old=args.remove_old,
+        ))
+    except Exception as e:
+        print(_color(f"\n[fail] Upgrade check failed: {e}\n", "31;1"))
+        return 1
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+
+    upgrades = result["upgrades"]
+    if not upgrades:
+        print(_color(f"\n[ok] All installed models are up to date (catalog v{result['catalog_version']}).\n", "32"))
+        return 0
+
+    if args.check:
+        print(_color(f"\nlocalforge upgrade --check (catalog v{result['catalog_version']})", "1"))
+        print("─" * 68)
+        for u in upgrades:
+            print(f"  • {u['current_model']} → {_color(u['suggested_model'], '36;1')} ({u['size_label']})")
+            print(f"    {u['reason']}")
+        print("\nRun `localforge upgrade` to download with confirmation.\n")
+    return 0
+
+
 def _cmd_models(args: argparse.Namespace) -> int:
     async def _fetch():
-        ram_gb = round(psutil.virtual_memory().total / (1024**3), 1)
+        profile = detect_hardware()
         backend = OllamaBackend(base_url=args.ollama_url)
         try:
             pulled = await backend.list_models()
         finally:
             await backend.close()
         pulled_ids = {m.id for m in pulled}
-        return ram_gb, pulled, build_recommendations(ram_gb, pulled_ids)
+        rec = recommend_for_hardware(profile, pulled_ids)
+        return profile, pulled, rec
 
-    ram_gb, pulled, recs = asyncio.run(_fetch())
+    profile, pulled, rec = asyncio.run(_fetch())
     if args.json:
         print(json.dumps({
-            "total_ram_gb": ram_gb,
+            "hardware": profile.to_dict(),
+            "catalog_version": rec["catalog_version"],
             "pulled": [m.model_dump() for m in pulled],
-            "recommended": recs,
+            "aliases": rec["aliases"],
+            "upgrades": rec["upgrades"],
+            "recommended": rec["models"],
         }, indent=2))
         return 0
 
-    print(_color(f"\nlocalforge models ({ram_gb} GB RAM)", "1"))
-    print("─" * 72)
+    print(_color(f"\nlocalforge models ({profile.chip} · {profile.total_ram_gb} GB RAM · {profile.free_disk_gb} GB free disk)", "1"))
+    print("─" * 78)
     if pulled:
         print("Pulled in Ollama:")
         for m in pulled:
             print(f"  ✓ {m.id:<30} {m.size or ''}")
     else:
-        print("Pulled in Ollama: (none — or Ollama is not running)")
+        print("Pulled in Ollama: (none — run `localforge init` to download starter models)")
 
-    print("\nRecommended for your hardware:")
-    for r in recs:
+    if rec["upgrades"]:
+        print(_color("\nUpgrades available (run `localforge upgrade`):", "36;1"))
+        for u in rec["upgrades"]:
+            print(f"  ↑ {u['current_model']} → {u['suggested_model']} ({u['size_label']}) — {u['reason']}")
+
+    print("\nRole aliases (pass these as \"model\" in API calls for zero-code upgrades):")
+    for role, target in rec["aliases"].items():
+        print(f"  {role:<12} → {target}")
+
+    print(f"\nCatalog v{rec['catalog_version']} recommendations:")
+    for r in rec["models"]:
         mark = "✓" if r["pulled"] else ("★" if r["recommended"] else " ")
         fit = "fits RAM" if r["fits_ram"] else f"needs {r['min_ram_gb']} GB+"
-        print(f"  {mark} {r['id']:<26} {r['size_label']:<8} [{fit:<12}] {r['description']}")
+        print(f"  {mark} {r['id']:<24} {r['size_label']:<9} [{fit:<12}] {r['description']}")
     print()
     return 0
 
@@ -596,6 +919,22 @@ def build_parser() -> argparse.ArgumentParser:
         description="Local-first LLM inference gateway, observability dashboard, and Arena.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Hardware-aware Day-1 setup: download starter models with your permission")
+    p_init.add_argument("--ollama-url", default=None, help="Override Ollama URL")
+    p_init.add_argument("--minimal", action="store_true", help="Only offer the single primary model (skip Arena opponent)")
+    p_init.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_upg = sub.add_parser("upgrade", help="Check for newer open-source models that fit your hardware and upgrade safely")
+    p_upg.add_argument("--ollama-url", default=None, help="Override Ollama URL")
+    p_upg.add_argument("--check", action="store_true", help="Only check and list available upgrades (no downloads)")
+    p_upg.add_argument("--refresh", action="store_true", help="Fetch the latest remote model catalog before checking")
+    p_upg.add_argument("--benchmark", action="store_true", help="Run a blind Arena comparison (old vs new) after pulling")
+    p_upg.add_argument("--remove-old", action="store_true", help="Remove superseded model after upgrading")
+    p_upg.add_argument("-y", "--yes", action="store_true", help="Skip download confirmation prompt")
+    p_upg.add_argument("--json", action="store_true", help="Output JSON upgrade report (implies --check)")
+    p_upg.set_defaults(func=_cmd_upgrade)
 
     p_doc = sub.add_parser("doctor", help="Check hardware, native arm64/GPU, Ollama, and pulled models")
     p_doc.add_argument("--ollama-url", default=None, help="Override Ollama URL")

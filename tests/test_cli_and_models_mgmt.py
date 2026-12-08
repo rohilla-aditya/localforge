@@ -105,12 +105,12 @@ def test_build_recommendations_marks_ram_fit_and_starters():
     assert recs_16["gemma4:12b"]["fits_ram"] is True
     assert recs_16["gemma4:12b"]["pulled"] is True
     assert recs_16["gemma4:12b"]["recommended"] is True
-    assert recs_16["ollama/qwen2.5:7b"]["recommended"] is True
+    assert recs_16["ollama/qwen3:8b"]["recommended"] is True
     assert recs_16["gemma4:26b"]["fits_ram"] is False
 
     recs_8 = {m["id"]: m for m in build_recommendations(8.0, set())}
     assert recs_8["gemma4:e4b"]["recommended"] is True
-    assert recs_8["ollama/llama3.2:3b"]["recommended"] is True
+    assert recs_8["ollama/qwen3:4b"]["recommended"] is True
     assert recs_8["gemma4:12b"]["fits_ram"] is False
 
 
