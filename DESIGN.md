@@ -142,6 +142,7 @@ error event inside a 200 stream.
 | Apps | `apps.py` | `POST /v1/apps/summarize`, `POST /v1/apps/embeddings`, `POST /v1/apps/code` |
 | Arena | `arena.py` | `POST /v1/arena/runs`, `POST /v1/arena/runs/stream`, `GET/DELETE /v1/arena/runs/{id}`, `GET /v1/arena/leaderboard`, `GET /v1/arena/rubric` |
 | Observability | `stats.py` | `GET /v1/stats/summary`, `GET /v1/stats/logs`, `GET /v1/system` (plus static `/ui` mounted in `main.py`) |
+| Model Lifecycle | `models_mgmt.py` | `GET /v1/models/recommended`, `POST /v1/models/pull` (SSE), `POST /v1/models/unload` |
 
 ### `src/apps/` — High-Level App Layer
 Thin wrappers around `InferenceEngine` that add prompt engineering and response shaping:
@@ -155,7 +156,7 @@ Thin wrappers around `InferenceEngine` that add prompt engineering and response 
 
 ### `src/models/schemas.py` — Pydantic Models
 All request/response types live here. Notable defaults:
-- `DEFAULT_MODEL = "gemma4:26b"`
+- `DEFAULT_MODEL = "auto"` (resolved at runtime by `InferenceEngine.resolve_model()` via `DEFAULT_MODEL` env → best pulled model → RAM-selected Gemma 4 variant)
 - `max_tokens` capped at 32768 (accommodates thinking models)
 
 ### `src/api/request_log.py` + `src/db/logger.py` — Observability
@@ -349,10 +350,5 @@ The `Gemma4Backend` auto-selects based on `psutil.virtual_memory()` at startup.
 
 ## Known Issues / TODOs
 
-- `DEFAULT_MODEL` and `LOG_LEVEL` env vars are set in docker-compose but not read by the code
-- Default `gemma4:26b` (~16 GB) on a 24 GB machine swaps heavily. `_select_variant()` picks 26b
-  for anything over 16 GB RAM, and `DEFAULT_MODEL` is hardcoded to 26b
-- The timings quoted in this document came from a dev machine whose Ollama turned out to be an
-  x86_64 build running under Rosetta, CPU only. Re-measure on a native arm64 Ollama with Metal
 - `/v1/chat/completions` does not support image inputs, `n` > 1, or `tool_choice` values other than `"auto"`/`"none"` (rejected with 400)
-- No authentication / API key layer
+- No authentication / API key layer or concurrency semaphore yet

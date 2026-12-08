@@ -1,7 +1,10 @@
-/* localforge zero-build UI controller — Observability, LLM-as-a-Judge Arena, Leaderboard */
+/* localforge zero-build UI controller — Playground, LLM Arena, Leaderboard, Observability, Model Manager */
 
 const state = {
   availableModels: [],
+  pulledCount: 0,
+  defaultModel: "gemma4:12b",
+  loadedModels: [],
   selectedCandidates: new Set(),
   rubric: [],
   logsOffset: 0,
@@ -9,13 +12,17 @@ const state = {
   logsTotal: 0,
   autoRefreshTimer: null,
   arenaAbort: null,
+  pgAbort: null,
+  pgHistory: [],
   liveCards: new Map(),
+  activeSnippet: "python",
 };
 
 const SAMPLES = {
   kv: "Explain how KV-cache speeds up autoregressive LLM decoding in 3 concise bullet points.",
   code: "Review this Python function for bugs and edge cases:\n\ndef average(nums=[]):\n    return sum(nums) / len(nums)",
   indic: "नमस्ते! KV-cache क्या होता है? कृपया सरल हिंदी में 3 वाक्यों में समझाएं।",
+  json: "Return a JSON object describing 3 open-source LLM runtimes (name, best_hardware, strength).",
 };
 
 // ── Utilities ───────────────────────────────────────────────────────────────
@@ -59,7 +66,7 @@ async function apiJson(url, opts) {
   return res.json();
 }
 
-// ── Theme & Navigation ──────────────────────────────────────────────────────
+// ── Theme, Tabs & Modals ────────────────────────────────────────────────────
 
 function initTheme() {
   const saved = localStorage.getItem("localforge_theme") || "dark";
@@ -97,12 +104,53 @@ function initTabs() {
   });
 }
 
+function openModal(id) {
+  document.getElementById(id).classList.remove("hidden");
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.add("hidden");
+}
+
+function initModals() {
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+  });
+  document.querySelectorAll(".modal-backdrop").forEach((bg) => {
+    bg.addEventListener("click", (e) => {
+      if (e.target === bg) bg.classList.add("hidden");
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
+    }
+  });
+
+  document.getElementById("open-models-btn").addEventListener("click", () => {
+    openModal("models-modal");
+    refreshModelManager();
+  });
+  document.getElementById("arena-open-models-btn").addEventListener("click", () => {
+    openModal("models-modal");
+    refreshModelManager();
+  });
+  document.getElementById("open-connect-btn").addEventListener("click", () => {
+    renderConnectSnippet();
+    openModal("connect-modal");
+  });
+}
+
 // ── System Strip & Models ───────────────────────────────────────────────────
 
 async function refreshSystem() {
   try {
     const sys = await apiJson("/v1/system");
     document.getElementById("app-version").textContent = `v${sys.version || "0.1.0"}`;
+    if (sys.default_model) {
+      state.defaultModel = sys.default_model;
+    }
+
     const healthPill = document.getElementById("health-pill");
     const ok = sys.status === "ok";
     const activeCount = Object.values(sys.backends || {}).filter(Boolean).length;
@@ -112,12 +160,12 @@ async function refreshSystem() {
     document.getElementById("ram-pill").textContent =
       `RAM ${h.available_ram_gb ?? "?"}/${h.total_ram_gb ?? "?"} GB free (${h.arch || ""})`;
 
+    state.loadedModels = sys.loaded_models || [];
     const loadedEl = document.getElementById("loaded-models");
-    const loaded = sys.loaded_models || [];
-    if (!loaded.length) {
+    if (!state.loadedModels.length) {
       loadedEl.innerHTML = `<span class="pill pill-mono muted">VRAM: idle</span>`;
     } else {
-      loadedEl.innerHTML = loaded
+      loadedEl.innerHTML = state.loadedModels
         .map((m) => {
           const onGpu = m.gpu_percent >= 50;
           return `<span class="pill pill-mono ${onGpu ? "pill-gpu" : "pill-cpu"}" title="${esc(m.size_gb)} GB total · ${esc(m.vram_gb)} GB VRAM">${esc(m.name)} · ${m.gpu_percent}% GPU</span>`;
@@ -133,11 +181,22 @@ async function refreshModels() {
   try {
     const data = await apiJson("/v1/models");
     const ids = (data.models || []).map((m) => m.id);
-    // Provide helpful defaults if Ollama isn't running yet
-    state.availableModels = ids.length ? ids : ["gemma4:e4b", "gemma4:12b", "gemma4:26b"];
+    state.pulledCount = ids.length;
+    state.availableModels = ids.length ? ids : ["gemma4:e4b", "gemma4:12b", "ollama/qwen2.5:7b"];
   } catch {
-    state.availableModels = ["gemma4:e4b", "gemma4:12b", "gemma4:26b"];
+    state.pulledCount = 0;
+    state.availableModels = ["gemma4:e4b", "gemma4:12b", "ollama/qwen2.5:7b"];
   }
+
+  // Update smart defaults if inputs are still set to "auto"
+  const pgModel = document.getElementById("pg-model");
+  const arenaJudge = document.getElementById("arena-judge");
+  const smartDefault = state.pulledCount > 0 ? state.defaultModel : "auto";
+  if (pgModel.value === "auto" && smartDefault !== "auto") pgModel.value = smartDefault;
+  if (arenaJudge.value === "auto" && smartDefault !== "auto") arenaJudge.value = smartDefault;
+
+  // Toggle "need 2 models" callout in Arena
+  document.getElementById("arena-need-models").classList.toggle("hidden", state.pulledCount >= 2);
 
   if (state.selectedCandidates.size === 0) {
     state.availableModels.slice(0, 2).forEach((m) => state.selectedCandidates.add(m));
@@ -148,7 +207,405 @@ async function refreshModels() {
   renderCandidateChips();
 }
 
-// ── Tab 1: Observability ────────────────────────────────────────────────────
+// ── Tab 1: Playground ───────────────────────────────────────────────────────
+
+function appendChatMessage(role, content, meta = null, thinking = "") {
+  const container = document.getElementById("pg-messages");
+  const hero = container.querySelector(".empty-hero");
+  if (hero) hero.remove();
+
+  const wrap = document.createElement("div");
+  wrap.className = `chat-msg ${role}`;
+
+  if (role === "assistant") {
+    wrap.innerHTML = `
+      <details class="thinking-box ${thinking ? "" : "hidden"}">
+        <summary>Reasoning / Thinking</summary>
+        <div class="thinking-content">${esc(thinking)}</div>
+      </details>
+      <div class="chat-bubble">${esc(content)}</div>
+      <div class="chat-meta">${meta ? esc(meta) : ""}</div>
+    `;
+  } else {
+    wrap.innerHTML = `<div class="chat-bubble">${esc(content)}</div>`;
+  }
+  container.appendChild(wrap);
+  container.scrollTop = container.scrollHeight;
+  return wrap;
+}
+
+async function sendPlaygroundMessage(e) {
+  e.preventDefault();
+  const inputEl = document.getElementById("pg-input");
+  const text = inputEl.value.trim();
+  if (!text) return;
+
+  const model = document.getElementById("pg-model").value.trim() || "auto";
+  const system = document.getElementById("pg-system").value.trim();
+  const thinkVal = document.getElementById("pg-think").value;
+  const temperature = Number(document.getElementById("pg-temp").value);
+
+  inputEl.value = "";
+  appendChatMessage("user", text);
+  state.pgHistory.push({ role: "user", content: text });
+
+  const messages = [];
+  if (system) messages.push({ role: "system", content: system });
+  messages.push(...state.pgHistory);
+
+  const payload = {
+    model,
+    messages,
+    temperature,
+    stream: true,
+    stream_options: { include_usage: true },
+  };
+  if (thinkVal !== "") payload.think = thinkVal === "true";
+
+  const sendBtn = document.getElementById("pg-send-btn");
+  const stopBtn = document.getElementById("pg-stop-btn");
+  sendBtn.disabled = true;
+  stopBtn.classList.remove("hidden");
+
+  const msgEl = appendChatMessage("assistant", "", "Connecting…");
+  const bubble = msgEl.querySelector(".chat-bubble");
+  const thinkBox = msgEl.querySelector(".thinking-box");
+  const thinkContent = msgEl.querySelector(".thinking-content");
+  const metaEl = msgEl.querySelector(".chat-meta");
+  const scroller = document.getElementById("pg-messages");
+
+  state.pgAbort = new AbortController();
+  const start = performance.now();
+  let ttftMs = null;
+  let answer = "";
+  let thinking = "";
+  let resolvedModel = model;
+  let usage = null;
+
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: state.pgAbort.signal,
+    });
+    if (!res.ok) {
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const j = await res.json();
+        errMsg = j.error?.message || j.detail || errMsg;
+      } catch {}
+      throw new Error(errMsg);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        const raw = line.slice(6).trim();
+        if (!raw || raw === "[DONE]") continue;
+        const chunk = JSON.parse(raw);
+        if (chunk.error) throw new Error(chunk.error.message || "Stream error");
+        if (chunk.model) resolvedModel = chunk.model;
+        if (chunk.usage) usage = chunk.usage;
+
+        const delta = chunk.choices?.[0]?.delta;
+        if (delta) {
+          if (delta.reasoning_content) {
+            if (ttftMs === null) ttftMs = performance.now() - start;
+            thinking += delta.reasoning_content;
+            thinkBox.classList.remove("hidden");
+            thinkContent.textContent = thinking;
+          }
+          if (delta.content) {
+            if (ttftMs === null) ttftMs = performance.now() - start;
+            answer += delta.content;
+            bubble.textContent = answer;
+          }
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      }
+    }
+
+    const elapsedMs = performance.now() - start;
+    if (answer) state.pgHistory.push({ role: "assistant", content: answer });
+    const parts = [resolvedModel];
+    if (ttftMs !== null) parts.push(`TTFT ${fmtMs(ttftMs)}`);
+    if (usage) {
+      parts.push(`${usage.completion_tokens} tok`);
+      const tps = elapsedMs > 0 ? (usage.completion_tokens / (elapsedMs / 1000)).toFixed(1) : null;
+      if (tps) parts.push(`~${tps} tok/s`);
+    }
+    parts.push(`Total ${fmtMs(elapsedMs)}`);
+    metaEl.textContent = parts.join(" · ");
+    refreshSystem();
+  } catch (err) {
+    if (err.name === "AbortError") {
+      metaEl.textContent = "Cancelled";
+    } else {
+      bubble.textContent = `Error: ${err.message}`;
+      bubble.style.color = "var(--red)";
+      metaEl.textContent = "Failed";
+      state.pgHistory.pop(); // remove failed user turn from history
+    }
+  } finally {
+    sendBtn.disabled = false;
+    stopBtn.classList.add("hidden");
+    state.pgAbort = null;
+  }
+}
+
+function initPlaygroundControls() {
+  const form = document.getElementById("pg-form");
+  const input = document.getElementById("pg-input");
+  form.addEventListener("submit", sendPlaygroundMessage);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
+  });
+  document.getElementById("pg-stop-btn").addEventListener("click", () => state.pgAbort?.abort());
+  document.getElementById("pg-clear-btn").addEventListener("click", () => {
+    state.pgHistory = [];
+    document.getElementById("pg-messages").innerHTML = `
+      <div class="empty-hero">
+        <h3>Chat privately with your local models</h3>
+        <p class="muted">Every message streams via <code>POST /v1/chat/completions</code> and logs real metrics to Observability.</p>
+      </div>
+    `;
+  });
+  document.querySelectorAll("[data-pg-sample]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      input.value = SAMPLES[btn.dataset.pgSample] || "";
+      input.focus();
+    });
+  });
+}
+
+// ── Model Manager Modal ─────────────────────────────────────────────────────
+
+async function refreshModelManager() {
+  await refreshSystem();
+  const vramSec = document.getElementById("vram-loaded-section");
+  const vramList = document.getElementById("vram-loaded-list");
+
+  if (state.loadedModels.length) {
+    vramSec.classList.remove("hidden");
+    vramList.innerHTML = state.loadedModels
+      .map(
+        (m) => `
+        <div class="model-rec-row">
+          <div class="model-rec-info">
+            <div class="model-rec-title">
+              <span>${esc(m.name)}</span>
+              <span class="badge ${m.gpu_percent >= 50 ? "badge-ok" : "badge-warn"}">${m.gpu_percent}% GPU</span>
+              <span class="badge badge-muted">${m.vram_gb}/${m.size_gb} GB VRAM</span>
+            </div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm unload-btn" data-model="${esc(m.name)}">Unload</button>
+        </div>
+      `
+      )
+      .join("");
+    vramList.querySelectorAll(".unload-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        btn.textContent = "Unloading…";
+        try {
+          await apiJson("/v1/models/unload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: btn.dataset.model }),
+          });
+          await refreshModelManager();
+        } catch (err) {
+          btn.textContent = `Error: ${err.message}`;
+        }
+      });
+    });
+  } else {
+    vramSec.classList.add("hidden");
+  }
+
+  const recList = document.getElementById("recommended-models-list");
+  try {
+    const data = await apiJson("/v1/models/recommended");
+    document.getElementById("models-ram-subtitle").textContent =
+      `Detected ${data.total_ram_gb} GB RAM · recommended default: ${data.recommended_default}`;
+    recList.innerHTML = (data.models || [])
+      .map((m) => {
+        const fitBadge = m.fits_ram
+          ? `<span class="badge badge-ok">Fits RAM</span>`
+          : `<span class="badge badge-warn">Needs ${m.min_ram_gb} GB+</span>`;
+        const recBadge = m.recommended ? `<span class="badge badge-accent">Starter Pick</span>` : "";
+        const action = m.pulled
+          ? `<span class="badge badge-ok">✓ Pulled</span>`
+          : `<button type="button" class="btn btn-secondary btn-sm pull-btn" data-model="${esc(m.id)}">⬇ Pull</button>`;
+        return `
+          <div class="model-rec-row">
+            <div class="model-rec-info">
+              <div class="model-rec-title">
+                <span>${esc(m.id)}</span>
+                <span class="badge badge-muted">${esc(m.size_label)}</span>
+                ${fitBadge}
+                ${recBadge}
+              </div>
+              <div class="model-rec-desc">${esc(m.description)}</div>
+            </div>
+            ${action}
+          </div>
+        `;
+      })
+      .join("");
+
+    recList.querySelectorAll(".pull-btn").forEach((btn) => {
+      btn.addEventListener("click", () => startModelPull(btn.dataset.model));
+    });
+  } catch (err) {
+    recList.innerHTML = `<div class="form-error">Failed to load recommendations: ${esc(err.message)}</div>`;
+  }
+}
+
+async function startModelPull(model) {
+  const box = document.getElementById("pull-progress-box");
+  const text = document.getElementById("pull-progress-text");
+  const fill = document.getElementById("pull-progress-fill");
+  box.classList.remove("hidden");
+  text.textContent = `Pulling ${model}…`;
+  fill.style.width = "5%";
+
+  try {
+    const res = await fetch("/v1/models/pull", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        const raw = line.slice(6).trim();
+        if (!raw || raw === "[DONE]") continue;
+        const ev = JSON.parse(raw);
+        if (ev.error) throw new Error(ev.error);
+        if (ev.done) {
+          text.textContent = `✓ Pulled ${model}`;
+          fill.style.width = "100%";
+        } else if (ev.status) {
+          text.textContent =
+            ev.percent !== null && ev.percent !== undefined
+              ? `${model}: ${ev.status} (${ev.percent}%)`
+              : `${model}: ${ev.status}`;
+          if (ev.percent !== null && ev.percent !== undefined) {
+            fill.style.width = `${ev.percent}%`;
+          }
+        }
+      }
+    }
+
+    await Promise.all([refreshModels(), refreshModelManager()]);
+  } catch (err) {
+    text.textContent = `Pull failed: ${err.message}`;
+    fill.style.width = "0%";
+  }
+}
+
+function initModelManagerControls() {
+  document.getElementById("custom-pull-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = document.getElementById("custom-pull-input");
+    const val = input.value.trim();
+    if (!val) return;
+    input.value = "";
+    startModelPull(val);
+  });
+}
+
+// ── Connect Your Tools Modal ────────────────────────────────────────────────
+
+function buildConnectSnippet(kind) {
+  const origin = window.location.origin;
+  const model = state.defaultModel || state.availableModels[0] || "gemma4:12b";
+  if (kind === "python") {
+    return `from openai import OpenAI
+
+client = OpenAI(base_url="${origin}/v1", api_key="unused")
+
+reply = client.chat.completions.create(
+    model="${model}",
+    messages=[{"role": "user", "content": "Explain KV-cache in one sentence."}],
+)
+print(reply.choices[0].message.content)`;
+  }
+  if (kind === "curl") {
+    return `curl -s ${origin}/v1/chat/completions \\
+  -H 'Content-Type: application/json' \\
+  -d '{
+    "model": "${model}",
+    "messages": [{"role": "user", "content": "Hello from localforge!"}]
+  }' | jq -r '.choices[0].message.content'`;
+  }
+  if (kind === "continue") {
+    return `// Continue / Cline — OpenAI-compatible provider config
+{
+  "provider": "openai",
+  "apiBase": "${origin}/v1",
+  "apiKey": "localforge",
+  "model": "${model}"
+}`;
+  }
+  return `# Open WebUI — Settings → Connections → OpenAI API
+Base URL : ${origin}/v1
+API Key  : localforge
+Models   : auto-discovered from ${origin}/v1/models`;
+}
+
+function renderConnectSnippet() {
+  document.getElementById("connect-code").textContent = buildConnectSnippet(state.activeSnippet);
+}
+
+function initConnectControls() {
+  document.querySelectorAll("#connect-tabs .chip-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeSnippet = btn.dataset.snippet;
+      document.querySelectorAll("#connect-tabs .chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderConnectSnippet();
+    });
+  });
+  document.getElementById("connect-copy-btn").addEventListener("click", async () => {
+    const code = document.getElementById("connect-code").textContent;
+    const btn = document.getElementById("connect-copy-btn");
+    try {
+      await navigator.clipboard.writeText(code);
+      btn.textContent = "✓ Copied";
+      setTimeout(() => (btn.textContent = "Copy"), 1500);
+    } catch {
+      btn.textContent = "Select & Copy";
+    }
+  });
+}
+
+// ── Tab 4: Observability ────────────────────────────────────────────────────
 
 async function refreshObservability() {
   await Promise.all([refreshSystem(), loadStatsSummary(), loadRequestLogs()]);
@@ -179,7 +636,6 @@ async function loadStatsSummary() {
     document.getElementById("kpi-tokens-sub").textContent =
       `${fmtNum(s.total_prompt_tokens)} prompt · ${fmtNum(s.total_completion_tokens)} completion`;
 
-    // Populate model filter dropdown
     const filterEl = document.getElementById("log-filter-model");
     const currentVal = filterEl.value;
     filterEl.innerHTML =
@@ -237,7 +693,7 @@ function renderThroughputChart(series) {
   const pts = series.filter((p) => p.decode_tps !== null && p.decode_tps !== undefined);
   if (!pts.length) {
     el.className = "chart-area empty-state";
-    el.textContent = "No decode speed samples in this window yet.";
+    el.textContent = "Send a message in Playground to see live throughput.";
     return;
   }
   el.className = "chart-area";
@@ -563,14 +1019,10 @@ async function runArenaStream(e) {
 
   const prompt = document.getElementById("arena-prompt").value.trim();
   const candidates = Array.from(state.selectedCandidates);
-  const judgeModel = document.getElementById("arena-judge").value.trim();
+  const judgeModel = document.getElementById("arena-judge").value.trim() || "auto";
 
   if (candidates.length < 2) {
     showArenaError("Select at least 2 candidate models to compare.");
-    return;
-  }
-  if (!judgeModel) {
-    showArenaError("Specify a judge model.");
     return;
   }
 
@@ -905,11 +1357,16 @@ function initLeaderboardControls() {
 async function init() {
   initTheme();
   initTabs();
+  initModals();
+  initPlaygroundControls();
+  initModelManagerControls();
+  initConnectControls();
   initObservabilityControls();
   initArenaControls();
   initLeaderboardControls();
 
-  await Promise.all([refreshObservability(), refreshModels(), loadDefaultRubric()]);
+  await refreshSystem();
+  await Promise.all([refreshModels(), loadDefaultRubric()]);
 }
 
 init();

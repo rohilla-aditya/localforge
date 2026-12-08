@@ -291,17 +291,17 @@ class OllamaBackend(Backend):
             })
         return running
 
-    async def pull_model(self, model: str, insecure: bool = False) -> None:
-        """Pull a model from the Ollama registry. Streams progress logs."""
+    async def pull_model_stream(self, model: str, insecure: bool = False) -> AsyncIterator[dict]:
+        """Pull a model from the Ollama registry and yield structured progress dicts."""
         client = await self._get_client()
         payload = {"name": model, "insecure": insecure, "stream": True}
         logger.info("Pulling model '%s' from Ollama registry…", model)
         try:
             async with client.stream(
                 "POST", "/api/pull", json=payload,
-                timeout=httpx.Timeout(600.0),  # pulls can take a while
+                timeout=httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0),
             ) as response:
-                response.raise_for_status()
+                self._raise_for_status(response, model)
                 async for line in response.aiter_lines():
                     if not line:
                         continue
@@ -311,13 +311,41 @@ class OllamaBackend(Backend):
                         continue
                     if "error" in data:
                         raise RuntimeError(f"Ollama pull error: {data['error']}")
-                    status = data.get("status", "")
-                    if status:
-                        logger.info("[pull] %s", status)
+                    total = data.get("total")
+                    completed = data.get("completed")
+                    percent = (
+                        round((completed / total) * 100, 1)
+                        if isinstance(total, (int, float)) and total > 0 and isinstance(completed, (int, float))
+                        else None
+                    )
+                    yield {
+                        "status": data.get("status", ""),
+                        "digest": data.get("digest"),
+                        "completed": completed,
+                        "total": total,
+                        "percent": percent,
+                    }
         except httpx.ConnectError as e:
             raise self._connection_error(e) from e
         except httpx.TimeoutException as e:
             raise self._timeout_error(e) from e
+
+    async def pull_model(self, model: str, insecure: bool = False) -> None:
+        """Pull a model from the Ollama registry. Streams progress logs."""
+        async for ev in self.pull_model_stream(model, insecure=insecure):
+            if ev.get("status"):
+                logger.info("[pull] %s", ev["status"])
+
+    async def unload_model(self, model: str) -> None:
+        """Ask Ollama to immediately evict a loaded model from RAM/VRAM (keep_alive=0)."""
+        client = await self._get_client()
+        try:
+            response = await client.post("/api/generate", json={"model": model, "keep_alive": 0})
+        except httpx.ConnectError as e:
+            raise self._connection_error(e) from e
+        except httpx.TimeoutException as e:
+            raise self._timeout_error(e) from e
+        self._raise_for_status(response, model)
 
     # ------------------------------------------------------------------
     # Chat API (/api/chat) — preferred for Gemma 4 and instruction-tuned models

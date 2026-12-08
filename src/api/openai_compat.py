@@ -226,12 +226,13 @@ def _usage(stats: GenerationStats) -> Usage:
 @router.post("/chat/completions", response_model=ChatCompletion, response_model_exclude_none=True)
 async def chat_completions(body: ChatCompletionRequest, request: Request):
     engine = request.app.state.engine
+    resolved_model = await engine.resolve_model(body.model)
     trace = current_trace()
     if trace is not None:  # log the model even if the request is rejected below
-        trace.resolved(body.model, engine.backend_name_for(body.model))
+        trace.resolved(resolved_model, engine.backend_name_for(resolved_model))
     _check_supported(body)
     args = dict(
-        model=body.model,
+        model=resolved_model,
         messages=_messages(body),
         temperature=0.7 if body.temperature is None else body.temperature,
         max_tokens=body.max_completion_tokens or body.max_tokens or DEFAULT_MAX_TOKENS,
@@ -253,7 +254,7 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         return ChatCompletion(
             id=completion_id,
             created=created,
-            model=body.model,
+            model=resolved_model,
             choices=[Choice(
                 message=AssistantMessage(
                     content=result.text,
@@ -281,7 +282,7 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         raise
 
     include_usage = bool(body.stream_options and body.stream_options.include_usage)
-    events = _stream_events(chunks, first, completion_id, created, body.model, include_usage)
+    events = _stream_events(chunks, first, completion_id, created, resolved_model, include_usage)
     return StreamingResponse(events, media_type="text/event-stream")
 
 

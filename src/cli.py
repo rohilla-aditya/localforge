@@ -1,0 +1,400 @@
+"""
+localforge CLI — Day-1 friendly entry point for macOS & Linux users.
+
+Commands:
+    localforge doctor    Check RAM, Apple Silicon native arch, Ollama GPU offload, and pulled models
+    localforge serve     Start the API + /ui dashboard (with optional --open browser launch)
+    localforge stats     Print local model speed & latency summary from SQLite
+    localforge models    List pulled models and hardware-recommended models
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import httpx
+import psutil
+
+from src.api.models_mgmt import build_recommendations
+from src.backends.gemma4 import select_variant_for_ram
+from src.backends.ollama import OllamaBackend
+
+
+@dataclass
+class DiagnosticCheck:
+    name: str
+    status: str  # "ok" | "warn" | "fail"
+    message: str
+    hint: str | None = None
+
+
+def _is_apple_silicon() -> bool:
+    if platform.system() != "Darwin":
+        return False
+    if platform.machine() == "arm64":
+        return True
+    try:
+        out = subprocess.check_output(["sysctl", "-n", "hw.optional.arm64"], text=True, stderr=subprocess.DEVNULL)
+        return out.strip() == "1"
+    except Exception:
+        return False
+
+
+def _ollama_binary_arch(ollama_path: str) -> str | None:
+    try:
+        out = subprocess.check_output(["file", ollama_path], text=True, stderr=subprocess.DEVNULL)
+        return out.strip()
+    except Exception:
+        return None
+
+
+async def run_doctor_checks(base_url: str | None = None) -> dict:
+    """Run all Day-1 environment & hardware diagnostics and return a structured report."""
+    checks: list[DiagnosticCheck] = []
+    vm = psutil.virtual_memory()
+    ram_gb = round(vm.total / (1024**3), 1)
+    avail_gb = round(vm.available / (1024**3), 1)
+    recommended_gemma = select_variant_for_ram(ram_gb).value
+    arena_opponent = "qwen2.5:7b" if ram_gb >= 12 else "llama3.2:3b"
+
+    # 1. Host hardware & RAM
+    checks.append(DiagnosticCheck(
+        name="hardware",
+        status="ok",
+        message=f"{platform.system()} ({platform.machine()}) · {ram_gb} GB RAM ({avail_gb} GB free) → recommended default: {recommended_gemma}",
+    ))
+
+    # 2. Ollama binary + macOS Rosetta detection
+    ollama_path = shutil.which("ollama")
+    if not ollama_path:
+        checks.append(DiagnosticCheck(
+            name="ollama_binary",
+            status="fail",
+            message="Ollama CLI not found on PATH.",
+            hint="Install Ollama: brew install ollama (macOS) or curl -fsSL https://ollama.com/install.sh | sh (Linux)",
+        ))
+    else:
+        arch_info = _ollama_binary_arch(ollama_path) if platform.system() == "Darwin" else None
+        if _is_apple_silicon() and arch_info and "x86_64" in arch_info and "arm64" not in arch_info:
+            checks.append(DiagnosticCheck(
+                name="ollama_binary",
+                status="warn",
+                message=f"Ollama at {ollama_path} is x86_64 (Rosetta) on Apple Silicon — GPU acceleration is disabled (~10x slower).",
+                hint="Install native arm64 Ollama from https://ollama.com/download or native /opt/homebrew.",
+            ))
+        else:
+            checks.append(DiagnosticCheck(
+                name="ollama_binary",
+                status="ok",
+                message=f"Ollama found at {ollama_path}" + (" (native arm64)" if _is_apple_silicon() else ""),
+            ))
+
+    # 3. Ollama daemon reachability & pulled models
+    backend = OllamaBackend(base_url=base_url)
+    pulled_ids: set[str] = set()
+    try:
+        reachable = await backend.health_check()
+        if not reachable:
+            checks.append(DiagnosticCheck(
+                name="ollama_server",
+                status="fail",
+                message=f"Cannot reach Ollama at {backend.base_url}.",
+                hint="Start Ollama in another terminal: ollama serve (or open the Ollama macOS app).",
+            ))
+        else:
+            checks.append(DiagnosticCheck(
+                name="ollama_server",
+                status="ok",
+                message=f"Ollama daemon is reachable at {backend.base_url}.",
+            ))
+
+            pulled = await backend.list_models()
+            pulled_ids = {m.id for m in pulled}
+            pulled_bare = [m.id.removeprefix("ollama/") for m in pulled]
+            if not pulled_bare:
+                checks.append(DiagnosticCheck(
+                    name="models",
+                    status="warn",
+                    message="No models pulled in Ollama yet.",
+                    hint=f"Pull a starter pair for chat & Arena: ollama pull {recommended_gemma} && ollama pull {arena_opponent}",
+                ))
+            elif len(pulled_bare) == 1:
+                checks.append(DiagnosticCheck(
+                    name="models",
+                    status="warn",
+                    message=f"1 model pulled ({pulled_bare[0]}) — pull a 2nd model to unlock the LLM Arena.",
+                    hint=f"Try: ollama pull {arena_opponent}",
+                ))
+            else:
+                preview = ", ".join(pulled_bare[:5]) + ("…" if len(pulled_bare) > 5 else "")
+                checks.append(DiagnosticCheck(
+                    name="models",
+                    status="ok",
+                    message=f"{len(pulled_bare)} models pulled ({preview}) — Arena ready.",
+                ))
+
+            # 4. GPU / VRAM check on currently loaded models
+            running = await backend.list_running_models()
+            if running:
+                cpu_only = [m["name"] for m in running if m["gpu_percent"] == 0]
+                if cpu_only:
+                    checks.append(DiagnosticCheck(
+                        name="gpu_offload",
+                        status="warn",
+                        message=f"Loaded model(s) running CPU-only (0% VRAM): {', '.join(cpu_only)}.",
+                        hint="Check that Ollama is native arm64/CUDA and the model fits in memory.",
+                    ))
+                else:
+                    summary = ", ".join(f"{m['name']} ({m['gpu_percent']}% GPU)" for m in running)
+                    checks.append(DiagnosticCheck(
+                        name="gpu_offload",
+                        status="ok",
+                        message=f"GPU acceleration active: {summary}.",
+                    ))
+            else:
+                checks.append(DiagnosticCheck(
+                    name="gpu_offload",
+                    status="ok",
+                    message="No models currently loaded in VRAM (idle — models load on first request).",
+                ))
+    finally:
+        await backend.close()
+
+    # 5. SQLite DB path check
+    db_url = os.environ.get("DATABASE_URL", "sqlite+aiosqlite:///./localforge.db")
+    if db_url.startswith("sqlite"):
+        raw_path = db_url.split("///", 1)[-1]
+        db_path = Path(raw_path).resolve()
+        parent_writable = db_path.parent.exists() and os.access(db_path.parent, os.W_OK)
+        if db_path.exists() and db_path.is_dir():
+            checks.append(DiagnosticCheck(
+                name="database",
+                status="fail",
+                message=f"SQLite path {db_path} is a directory instead of a file.",
+                hint="Remove the empty directory and let localforge create the SQLite file.",
+            ))
+        elif parent_writable:
+            checks.append(DiagnosticCheck(
+                name="database",
+                status="ok",
+                message=f"SQLite path ready: {db_path}",
+            ))
+        else:
+            checks.append(DiagnosticCheck(
+                name="database",
+                status="fail",
+                message=f"Database directory is not writable: {db_path.parent}",
+                hint="Set DATABASE_URL to a writable path.",
+            ))
+
+    has_fail = any(c.status == "fail" for c in checks)
+    has_warn = any(c.status == "warn" for c in checks)
+    return {
+        "overall": "fail" if has_fail else ("warn" if has_warn else "ok"),
+        "recommended_default": recommended_gemma,
+        "recommended_arena_pair": [recommended_gemma, f"ollama/{arena_opponent}"],
+        "checks": [asdict(c) for c in checks],
+        "recommendations": build_recommendations(ram_gb, pulled_ids),
+    }
+
+
+def _color(text: str, code: str) -> str:
+    if not sys.stdout.isatty():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    report = asyncio.run(run_doctor_checks(base_url=args.ollama_url))
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 1 if report["overall"] == "fail" else 0
+
+    print(_color("\nlocalforge doctor", "1"))
+    print("─" * 56)
+    tag_map = {
+        "ok": _color("[ok]  ", "32;1"),
+        "warn": _color("[warn]", "33;1"),
+        "fail": _color("[fail]", "31;1"),
+    }
+    for c in report["checks"]:
+        print(f"{tag_map[c['status']]}  {c['message']}")
+        if c.get("hint"):
+            print(f"        → {c['hint']}")
+    print("─" * 56)
+    if report["overall"] == "ok":
+        print(_color("Everything looks good! Run: localforge serve --open\n", "32"))
+    elif report["overall"] == "warn":
+        print(_color("Ready with warnings above. Run: localforge serve --open\n", "33"))
+    else:
+        print(_color("Fix the [fail] items above before starting localforge.\n", "31"))
+    return 1 if report["overall"] == "fail" else 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    if args.model:
+        os.environ["DEFAULT_MODEL"] = args.model
+    if args.log_level:
+        os.environ["LOG_LEVEL"] = args.log_level.upper()
+
+    display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    base = f"http://{display_host}:{args.port}"
+    print(_color("\nlocalforge", "1") + " — local-first inference workbench")
+    print(f"  UI Dashboard & Arena : {_color(f'{base}/ui', '36')}")
+    print(f"  OpenAI Base URL      : {base}/v1")
+    print(f"  Interactive API Docs : {base}/docs")
+    print(f"  Default Model        : {os.environ.get('DEFAULT_MODEL', 'auto (best pulled for your RAM)')}\n")
+
+    if args.open:
+        def _open_later():
+            time.sleep(1.2)
+            webbrowser.open(f"{base}/ui")
+
+        threading.Thread(target=_open_later, daemon=True).start()
+
+    uvicorn.run(
+        "src.main:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+        log_level=(args.log_level or "info").lower(),
+    )
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    from src.db import logger as db_logger
+
+    async def _load():
+        await db_logger.init_db()
+        try:
+            return await db_logger.get_stats_summary(hours=args.hours)
+        finally:
+            await db_logger.close_db()
+
+    summary = asyncio.run(_load())
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    win = "all time" if args.hours == 0 else f"last {args.hours}h"
+    print(_color(f"\nlocalforge stats ({win})", "1"))
+    print("─" * 72)
+    print(
+        f"Requests: {summary['total_requests']}  "
+        f"Success: {summary['success_rate'] * 100:.1f}%  "
+        f"Avg tok/s: {summary['avg_decode_tps'] or '—'}  "
+        f"p50 TTFT: {summary['p50_ttft_ms'] or '—'} ms"
+    )
+    models = summary.get("by_model") or []
+    if not models:
+        print("No requests logged in this window yet.\n")
+        return 0
+    print(f"\n{'MODEL':<28} {'REQS':>6} {'TOK/S':>8} {'TTFT(ms)':>10} {'LOAD(ms)':>10} {'LAT(ms)':>10}")
+    print("-" * 76)
+    for m in models:
+        print(
+            f"{m['model']:<28} {m['requests']:>6} "
+            f"{str(m['avg_decode_tps'] or '—'):>8} "
+            f"{str(m['avg_ttft_ms'] or '—'):>10} "
+            f"{str(m['avg_load_ms'] or '—'):>10} "
+            f"{str(m['avg_latency_ms'] or '—'):>10}"
+        )
+    print()
+    return 0
+
+
+def _cmd_models(args: argparse.Namespace) -> int:
+    async def _fetch():
+        ram_gb = round(psutil.virtual_memory().total / (1024**3), 1)
+        backend = OllamaBackend(base_url=args.ollama_url)
+        try:
+            pulled = await backend.list_models()
+        finally:
+            await backend.close()
+        pulled_ids = {m.id for m in pulled}
+        return ram_gb, pulled, build_recommendations(ram_gb, pulled_ids)
+
+    ram_gb, pulled, recs = asyncio.run(_fetch())
+    if args.json:
+        print(json.dumps({
+            "total_ram_gb": ram_gb,
+            "pulled": [m.model_dump() for m in pulled],
+            "recommended": recs,
+        }, indent=2))
+        return 0
+
+    print(_color(f"\nlocalforge models ({ram_gb} GB RAM)", "1"))
+    print("─" * 72)
+    if pulled:
+        print("Pulled in Ollama:")
+        for m in pulled:
+            print(f"  ✓ {m.id:<30} {m.size or ''}")
+    else:
+        print("Pulled in Ollama: (none — or Ollama is not running)")
+
+    print("\nRecommended for your hardware:")
+    for r in recs:
+        mark = "✓" if r["pulled"] else ("★" if r["recommended"] else " ")
+        fit = "fits RAM" if r["fits_ram"] else f"needs {r['min_ram_gb']} GB+"
+        print(f"  {mark} {r['id']:<26} {r['size_label']:<8} [{fit:<12}] {r['description']}")
+    print()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="localforge",
+        description="Local-first LLM inference gateway, observability dashboard, and Arena.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Check hardware, native arm64/GPU, Ollama, and pulled models")
+    p_doc.add_argument("--ollama-url", default=None, help="Override Ollama URL")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON report")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_srv = sub.add_parser("serve", help="Start the localforge server and /ui dashboard")
+    p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_srv.add_argument("--port", type=int, default=8000, help="Port (default: 8000)")
+    p_srv.add_argument("--reload", action="store_true", help="Enable auto-reload for development")
+    p_srv.add_argument("--model", default=None, help="Set DEFAULT_MODEL for this session")
+    p_srv.add_argument("--log-level", default=None, help="Logging level (INFO, DEBUG, WARNING)")
+    p_srv.add_argument("--open", action="store_true", help="Open http://127.0.0.1:<port>/ui in your browser")
+    p_srv.set_defaults(func=_cmd_serve)
+
+    p_stats = sub.add_parser("stats", help="Show model speed and latency stats from SQLite")
+    p_stats.add_argument("--hours", type=int, default=24, help="Lookback hours (0 = all time)")
+    p_stats.add_argument("--json", action="store_true", help="Output JSON summary")
+    p_stats.set_defaults(func=_cmd_stats)
+
+    p_models = sub.add_parser("models", help="List pulled and hardware-recommended models")
+    p_models.add_argument("--ollama-url", default=None, help="Override Ollama URL")
+    p_models.add_argument("--json", action="store_true", help="Output JSON")
+    p_models.set_defaults(func=_cmd_models)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

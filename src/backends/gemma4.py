@@ -37,15 +37,19 @@ INDIC_SYSTEM_PROMPT = (
 )
 
 
+def select_variant_for_ram(ram_gb: float) -> Gemma4Variant:
+    """Pick the largest Gemma 4 variant that runs smoothly without swapping."""
+    if ram_gb < 12:
+        return Gemma4Variant.E4B
+    if ram_gb < 32:
+        return Gemma4Variant.B12
+    return Gemma4Variant.B26
+
+
 def _select_variant() -> Gemma4Variant:
     """Pick the largest Gemma 4 variant that fits in available system RAM."""
     ram_gb = psutil.virtual_memory().total / (1024**3)
-    if ram_gb < 8:
-        variant = Gemma4Variant.E4B
-    elif ram_gb <= 16:
-        variant = Gemma4Variant.B12
-    else:
-        variant = Gemma4Variant.B26
+    variant = select_variant_for_ram(ram_gb)
     logger.info("Detected %.1f GB RAM — selected variant %s", ram_gb, variant.value)
     return variant
 
@@ -60,9 +64,9 @@ class Gemma4Backend(OllamaBackend):
     - Applies a multilingual/Indic-aware system prompt by default
 
     RAM thresholds:
-        <8 GB   → gemma4:e4b  (~3 GB, CPU-friendly)
-        8–16 GB → gemma4:12b  (~8 GB, balanced)
-        >16 GB  → gemma4:26b  (~16 GB MoE, best quality)
+        <12 GB   → gemma4:e4b  (~4 GB, CPU-friendly)
+        12–31 GB → gemma4:12b  (~8 GB, balanced — ideal for 16–24 GB machines)
+        ≥32 GB   → gemma4:26b  (~16 GB MoE, best quality without swapping)
     """
 
     def __init__(
@@ -194,9 +198,19 @@ class Gemma4Backend(OllamaBackend):
 
     async def list_models(self) -> list[ModelInfo]:
         all_models = await super().list_models()
-        gemma4_ids = {v.value for v in Gemma4Variant}
-        gemma4_models = [m for m in all_models if any(g in m.id for g in gemma4_ids)]
-        return gemma4_models if gemma4_models else all_models
+        gemma4_models = []
+        for m in all_models:
+            bare = m.id.removeprefix("ollama/")
+            if bare.startswith("gemma4"):
+                gemma4_models.append(
+                    ModelInfo(
+                        id=bare,
+                        backend="gemma4",
+                        size=m.size,
+                        description=m.description,
+                    )
+                )
+        return gemma4_models
 
     async def generate_raw(
         self,

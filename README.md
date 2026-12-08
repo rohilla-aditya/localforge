@@ -45,7 +45,7 @@ Local AI tools generally fall into two layers:
 | **Open WebUI** | Consumer chat frontend | Full ChatGPT-style web app with user accounts, chat history, and document folders |
 | **`localforge`** | **Local gateway + eval workbench** | **Single-process OpenAI drop-in + zero-config SQLite latency/VRAM observability (`/ui`) + blind LLM-as-a-Judge Arena to benchmark open-source models on your own hardware** |
 
-## Quick start
+## Quick start (Day 1 on macOS or Linux)
 
 You need macOS or Linux, [Ollama](https://ollama.com/), Python 3.11+ and [uv](https://github.com/astral-sh/uv).
 
@@ -53,26 +53,38 @@ You need macOS or Linux, [Ollama](https://ollama.com/), Python 3.11+ and [uv](ht
 git clone https://github.com/rohilla-aditya/localforge.git
 cd localforge
 
-# 1. Install Ollama and pull a Gemma 4 model sized for your RAM
-brew install ollama                 # Linux: curl -fsSL https://ollama.com/install.sh | sh
-bash scripts/setup_gemma4.sh        # or: ollama pull gemma4:12b
+# 1. Install localforge (and optional dev tools)
+uv sync --extra dev
+# add --extra ml for HuggingFace models and sentence-transformers embeddings (pulls torch, ~2 GB)
 
-# 2. Install dependencies
-uv venv && uv pip install -e ".[dev]"
-# add ".[dev,ml]" for HuggingFace models and embeddings (pulls in torch, ~2 GB)
+# 2. Check your hardware, native arm64/GPU setup, Ollama, and pulled models
+uv run localforge doctor
 
-# 3. Run the server
-.venv/bin/python -m uvicorn src.main:app --reload --port 8000
+# 3. Start the server and open the built-in /ui workbench
+uv run localforge serve --open
 ```
 
-Try it:
+Inside **http://localhost:8000/ui**, you can:
+- Click **⬇ Models** to pull hardware-recommended starter models (e.g. `gemma4:12b` + `ollama/qwen2.5:7b`) with live download progress — or run `bash scripts/setup_gemma4.sh` from the terminal.
+- Chat immediately in **Playground**, run blind multi-model comparisons in **LLM Arena**, inspect **Observability** latency/VRAM charts, or click **⚡ Connect** for copyable Python SDK, `curl`, Continue, Cline, and Open WebUI configs.
+
+Or test from the terminal (omitting `"model"` automatically picks the best pulled model for your RAM):
 
 ```bash
 curl -s localhost:8000/v1/inference -H 'Content-Type: application/json' \
   -d '{"prompt": "Explain KV-cache in one sentence.", "think": false}' | jq .text
 ```
 
-Interactive API docs are at http://localhost:8000/docs, and the built-in **Observability & LLM Arena UI** is at http://localhost:8000/ui.
+Interactive API docs are at http://localhost:8000/docs, and the built-in **Playground, Observability & LLM Arena UI** is at http://localhost:8000/ui.
+
+### CLI commands
+
+| Command | What it does |
+|---------|--------------|
+| `localforge doctor` | Checks RAM, native Apple Silicon `arm64` vs. Rosetta, Ollama reachability, GPU VRAM offload, and pulled models (`--json` supported) |
+| `localforge serve [--port 8000] [--model ...] [--open]` | Starts localforge and optionally opens `/ui` in your browser |
+| `localforge stats [--hours 24]` | Prints per-model `tok/s`, TTFT, and latency table from SQLite |
+| `localforge models` | Lists pulled models and hardware-fit recommendations |
 
 ### With Docker Compose
 
@@ -93,9 +105,7 @@ Apple GPU. Prefer the local setup there.
 | `gemma4:26b` | ~16 GB | Best quality; wants 32 GB+ to run without swapping |
 | `ollama/<anything>` | varies | Any other model you've pulled, e.g. `ollama/qwen2.5:7b` |
 
-The request default is `gemma4:26b`. If responses are slow, check memory pressure first: on a
-24 GB Mac, 26b pushes the system into swap and runs at ~6–9 tokens/s. Pass `"model": "gemma4:12b"`
-or a smaller model instead.
+When `"model"` is omitted (or set to `"auto"`), localforge checks `DEFAULT_MODEL`, then picks the best already-pulled model for your RAM (preferring `gemma4:e4b` under 12 GB, `gemma4:12b` on 12–31 GB, and `gemma4:26b` on 32 GB+).
 
 ## Using the API
 
@@ -116,6 +126,9 @@ or a smaller model instead.
 | GET | `/v1/system` | Host RAM, backend health, and loaded Ollama models (RAM vs. VRAM) |
 | GET | `/ui` | Built-in zero-build Observability Dashboard, LLM Arena & Leaderboard UI |
 | GET | `/v1/models` | List models across all backends (also in OpenAI's format) |
+| GET | `/v1/models/recommended` | Hardware-tailored model recommendations with RAM-fit and pulled status |
+| POST | `/v1/models/pull` | Pull a model into Ollama with live SSE download progress |
+| POST | `/v1/models/unload` | Evict a loaded model from Ollama RAM/VRAM (`keep_alive: 0`) |
 | GET | `/health` | Backend health |
 
 ### From OpenAI SDKs and tools
@@ -365,11 +378,10 @@ prompt_tokens, completion_tokens, latency_ms, ttft_ms, load_ms, prompt_eval_ms, 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Where Ollama is running |
-| `DATABASE_URL` | `sqlite+aiosqlite:///./localforge.db` | SQLite database URL for request logs |
+| `DEFAULT_MODEL` | `auto` (best pulled / RAM-fit) | Default model when `"model"` is omitted or `"auto"` |
+| `LOG_LEVEL` | `INFO` | Python/Uvicorn log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `DATABASE_URL` | `sqlite+aiosqlite:///./localforge.db` | SQLite database URL for request logs & Arena runs |
 | `CORS_ALLOW_ORIGINS` | `localhost` / `127.0.0.1` | Comma-separated allowed browser CORS origins |
-
-`DEFAULT_MODEL` and `LOG_LEVEL` appear in `docker-compose.yml` but aren't read yet; the default model
-is set in `src/models/schemas.py`.
 
 ## Development
 
@@ -401,7 +413,6 @@ src/
 ## Limitations
 
 - No authentication. Run it on localhost or a trusted network only.
-- The default model, `gemma4:26b`, is too large for machines with less than ~32 GB of RAM.
 - The OpenAI-compatible endpoints cover chat (including JSON mode and tool calling) and embeddings: no image inputs, `n` > 1, or legacy `/v1/completions` yet.
 
 ## Roadmap
@@ -410,7 +421,10 @@ src/
 - [x] OpenAI-compatible `POST /v1/chat/completions`
 - [x] Tool calling, `stop` sequences, JSON/schema mode, and `POST /v1/embeddings`
 - [x] LLM-as-a-Judge local Arena (`POST /v1/arena/runs` + leaderboard)
-- [x] Zero-build `/ui` observability dashboard & Arena frontend
-- [ ] `/readyz` readiness check and keeping models loaded between requests
+- [x] Zero-build `/ui` Playground, Observability Dashboard, Model Manager & Arena frontend
+- [x] `localforge` CLI (`doctor`, `serve`, `stats`, `models`) & smart RAM-aware default model
+- [x] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment
+- [ ] Apple Silicon `mlx/` backend (`mlx-lm`) for MLX vs. Ollama Arena benchmarking
+- [ ] Vision (`image_url`) support and batch JSONL eval suites in the Arena
+- [ ] `/readyz` readiness check and concurrency limiter (`MAX_CONCURRENT_REQUESTS`)
 - [ ] API-key authentication
-- [ ] Read `DEFAULT_MODEL` and `LOG_LEVEL` from the environment

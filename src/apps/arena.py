@@ -71,13 +71,14 @@ class ArenaRunner:
         created_at = datetime.now(timezone.utc)
         rubric = list(req.rubric) if req.rubric else list(DEFAULT_RUBRIC)
         shuffle_seed = req.seed if req.seed is not None else random.randint(1, 2**31 - 1)
+        judge_model = await self.engine.resolve_model(req.judge_model)
         run_start = time.perf_counter()
 
         yield {
             "event": "run_start",
             "run_id": run_id,
             "candidates": req.candidates,
-            "judge_model": req.judge_model,
+            "judge_model": judge_model,
             "rubric": [c.model_dump() for c in rubric],
         }
 
@@ -196,7 +197,7 @@ class ArenaRunner:
             yield {
                 "event": "judge_start",
                 "run_id": run_id,
-                "judge_model": req.judge_model,
+                "judge_model": judge_model,
                 "evaluated_count": len(successful),
             }
             judge_messages = _build_judge_messages(
@@ -211,7 +212,7 @@ class ArenaRunner:
             try:
                 try:
                     judge_res = await self.engine.chat(
-                        model=req.judge_model,
+                        model=judge_model,
                         messages=judge_messages,
                         temperature=0.0,
                         max_tokens=2048,
@@ -221,7 +222,7 @@ class ArenaRunner:
                 except UnsupportedFeatureError:
                     # Fall back to prompt-instructed JSON when judge backend doesn't support schema mode.
                     judge_res = await self.engine.chat(
-                        model=req.judge_model,
+                        model=judge_model,
                         messages=judge_messages,
                         temperature=0.0,
                         max_tokens=2048,
@@ -233,7 +234,7 @@ class ArenaRunner:
                 )
             except Exception as e:
                 judge_error = str(e) or type(e).__name__
-                logger.warning("Arena judge '%s' failed: %s", req.judge_model, judge_error)
+                logger.warning("Arena judge '%s' failed: %s", judge_model, judge_error)
 
             if judge_error is not None:
                 status = "partial"
@@ -245,7 +246,7 @@ class ArenaRunner:
             yield {
                 "event": "judge_done",
                 "run_id": run_id,
-                "judge_model": req.judge_model,
+                "judge_model": judge_model,
                 "winner_model": winner_model,
                 "judge_summary": judge_summary,
                 "judge_error": judge_error,
@@ -262,7 +263,7 @@ class ArenaRunner:
             system_prompt=req.system,
             expected_answer=req.expected_answer,
             rubric_json=json.dumps([c.model_dump() for c in rubric]),
-            judge_model=req.judge_model,
+            judge_model=judge_model,
             judge_summary=judge_summary,
             judge_thinking=judge_thinking,
             judge_error=judge_error,

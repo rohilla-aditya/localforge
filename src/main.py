@@ -13,10 +13,14 @@ from fastapi.staticfiles import StaticFiles
 
 from src.engine.engine import InferenceEngine
 from src.db.logger import close_db, init_db
-from src.api import health, inference, apps, openai_compat, arena, stats
+from src.api import health, inference, apps, openai_compat, arena, stats, models_mgmt
 from src.api.request_log import RequestLogMiddleware, flush_pending_writes
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
+_log_level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, _log_level_name, logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+)
 logger = logging.getLogger(__name__)
 
 
@@ -61,6 +65,7 @@ app.add_middleware(
 app.add_middleware(RequestLogMiddleware)
 
 app.include_router(health.router)
+app.include_router(models_mgmt.router)
 app.include_router(inference.router)
 app.include_router(apps.router)
 app.include_router(openai_compat.router)

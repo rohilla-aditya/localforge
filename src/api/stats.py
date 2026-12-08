@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import platform
 from typing import Literal, Optional
 
@@ -74,7 +75,7 @@ async def stats_logs(
 
 @router.get("/system")
 async def system_status(request: Request) -> dict:
-    """Host memory/CPU status, backend health, and currently loaded Ollama models (RAM vs VRAM)."""
+    """Host memory/CPU status, backend health, active default model, and loaded Ollama models (RAM vs VRAM)."""
     engine = request.app.state.engine
     backends = await engine.health_all()
 
@@ -83,10 +84,16 @@ async def system_status(request: Request) -> dict:
     if ollama is not None and hasattr(ollama, "list_running_models"):
         loaded_models = await ollama.list_running_models()
 
+    default_model = None
+    resolve_fn = getattr(engine, "resolve_model", None)
+    if inspect.iscoroutinefunction(resolve_fn):
+        default_model = await resolve_fn("auto")
+
     vm = psutil.virtual_memory()
     return {
         "status": "ok" if any(backends.values()) else "degraded",
         "version": "0.1.0",
+        "default_model": default_model,
         "host": {
             "platform": platform.system(),
             "arch": platform.machine(),

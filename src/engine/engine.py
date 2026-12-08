@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import time
 import logging
+import os
+import time
 from typing import AsyncIterator
 
 from src.api.request_log import current_trace
@@ -37,10 +38,46 @@ class InferenceEngine:
     def __init__(self) -> None:
         self._gemma4 = Gemma4Backend()
         self.backends: dict[str, Backend] = {
+            "gemma4":      self._gemma4,
             "ollama":      OllamaBackend(),
             "huggingface": HuggingFaceBackend(),
-            "gemma4":      self._gemma4,
         }
+
+    async def resolve_model(self, model: str | None) -> str:
+        """
+        Resolve 'auto' (or empty) to a concrete model name:
+          1. DEFAULT_MODEL env var, if explicitly configured (and not 'auto')
+          2. Best already-pulled model (preferring the RAM-appropriate Gemma 4 variant,
+             then any pulled Gemma 4 variant, then the first pulled chat model)
+          3. RAM-selected Gemma 4 variant as fallback when nothing is pulled yet
+        """
+        if model and model.strip() and model.strip().lower() != "auto":
+            return model.strip()
+
+        env_default = os.environ.get("DEFAULT_MODEL", "").strip()
+        if env_default and env_default.lower() != "auto":
+            return env_default
+
+        preferred = self._gemma4.model_name
+        try:
+            pulled = await self.list_all_models()
+        except Exception:
+            pulled = []
+
+        if pulled:
+            ids = [m.id for m in pulled]
+            if preferred in ids:
+                return preferred
+            for mid in ids:
+                if mid.startswith("gemma4"):
+                    return mid
+            for mid in ids:
+                low = mid.lower()
+                if not any(tok in low for tok in ("embed", "minilm", "bge-")):
+                    return mid
+            return ids[0]
+
+        return preferred
 
     def _resolve(self, model: str) -> tuple[Backend, str]:
         """Return (backend, model name as that backend knows it)."""
@@ -68,10 +105,11 @@ class InferenceEngine:
         except Exception as e:
             logger.warning("Warmup failed for '%s' (Ollama may not be running yet): %s", model, e)
 
-    async def _traced_generate(self, model: str, call) -> tuple[GenerationResult, str, float]:
+    async def _traced_generate(self, model: str, call) -> tuple[GenerationResult, str, float, str]:
         """Run a non-streaming backend call, recording model/backend/stats/errors on the request trace."""
-        backend, bare_model = self._resolve(model)
-        trace = self._trace(model, backend)
+        resolved_model = await self.resolve_model(model)
+        backend, bare_model = self._resolve(resolved_model)
+        trace = self._trace(resolved_model, backend)
         start = time.perf_counter()
         try:
             result = await call(backend, bare_model)
@@ -82,12 +120,13 @@ class InferenceEngine:
         if trace is not None:
             trace.stats = result.stats
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
-        return result, self._backend_name(backend), latency_ms
+        return result, self._backend_name(backend), latency_ms, resolved_model
 
     async def _traced_stream(self, model: str, call) -> AsyncIterator[StreamChunk]:
         """Run a streaming backend call, recording time to first token, stats and errors on the trace."""
-        backend, bare_model = self._resolve(model)
-        trace = self._trace(model, backend)
+        resolved_model = await self.resolve_model(model)
+        backend, bare_model = self._resolve(resolved_model)
+        trace = self._trace(resolved_model, backend)
         if trace is not None:
             trace.stream = True
         try:
@@ -115,7 +154,7 @@ class InferenceEngine:
         response_format: str | dict | None = None,
     ) -> InferenceResponse:
         extra = _optional_kwargs(stop=stop, response_format=response_format)
-        result, backend_name, latency_ms = await self._traced_generate(
+        result, backend_name, latency_ms, resolved_model = await self._traced_generate(
             model,
             lambda backend, bare: backend.generate(
                 prompt=prompt, model=bare, temperature=temperature,
@@ -126,7 +165,7 @@ class InferenceEngine:
         return InferenceResponse(
             text=result.text,
             thinking=result.thinking,
-            model=model,
+            model=resolved_model,
             usage=UsageInfo(
                 prompt_tokens=stats.prompt_tokens,
                 completion_tokens=stats.completion_tokens,
@@ -171,7 +210,7 @@ class InferenceEngine:
     ) -> GenerationResult:
         """Multi-turn chat. messages: [{"role": "system"|"user"|"assistant"|"tool", "content": str, ...}]."""
         extra = _optional_kwargs(stop=stop, response_format=response_format, tools=tools)
-        result, _, _ = await self._traced_generate(
+        result, _, _, _ = await self._traced_generate(
             model,
             lambda backend, bare: backend.chat_completion(
                 messages=messages, model=bare, temperature=temperature,
@@ -216,12 +255,18 @@ class InferenceEngine:
 
     async def list_all_models(self) -> list[ModelInfo]:
         all_models: list[ModelInfo] = []
-        seen: set[str] = set()  # the Gemma 4 backend lists Ollama models the Ollama backend lists too
+        seen_ids: set[str] = set()
+        seen_bare: set[str] = set()
         for backend in self.backends.values():
             try:
                 models = await backend.list_models()
-                all_models.extend(m for m in models if m.id not in seen)
-                seen.update(m.id for m in models)
+                for m in models:
+                    bare = m.id.removeprefix("ollama/")
+                    if m.id in seen_ids or (m.backend == "ollama" and bare in seen_bare):
+                        continue
+                    all_models.append(m)
+                    seen_ids.add(m.id)
+                    seen_bare.add(bare)
             except Exception as e:
                 logger.warning("Failed to list models from backend: %s", e)
         return all_models
