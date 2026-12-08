@@ -189,6 +189,7 @@ async def test_doctor_detects_rosetta_and_cpu_only_offload(monkeypatch):
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/local/bin/ollama")
     monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(cli, "_is_apple_silicon", lambda: True)
+    monkeypatch.setattr(cli, "_running_ollama_daemon", lambda: None)
     monkeypatch.setattr(cli, "_ollama_binary_arch", lambda path: "Mach-O 64-bit executable x86_64")
 
     monkeypatch.setattr(OllamaBackend, "health_check", AsyncMock(return_value=True))
@@ -210,6 +211,38 @@ async def test_doctor_detects_rosetta_and_cpu_only_offload(monkeypatch):
     assert "Rosetta" in by_name["ollama_binary"]["message"]
     assert by_name["models"]["status"] == "warn"  # 1 model -> prompts for 2nd Arena model
     assert by_name["gpu_offload"]["status"] == "warn"  # 0% VRAM
+
+
+async def test_doctor_detects_rosetta_running_daemon_even_when_cli_is_universal(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/local/bin/ollama")
+    monkeypatch.setattr(cli.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(cli, "_is_apple_silicon", lambda: True)
+    monkeypatch.setattr(
+        cli, "_running_ollama_daemon", lambda: (23635, "/usr/local/Cellar/ollama/0.20.4/bin/ollama")
+    )
+
+    def fake_arch(path: str) -> str:
+        if "Cellar" in path:
+            return "Mach-O 64-bit executable x86_64"
+        return "Mach-O universal binary with 2 architectures: [x86_64] [arm64]"
+
+    monkeypatch.setattr(cli, "_ollama_binary_arch", fake_arch)
+    monkeypatch.setattr(OllamaBackend, "health_check", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        OllamaBackend,
+        "list_models",
+        AsyncMock(return_value=[
+            ModelInfo(id="ollama/gemma4:12b", backend="ollama"),
+            ModelInfo(id="ollama/qwen2.5:7b", backend="ollama"),
+        ]),
+    )
+    monkeypatch.setattr(OllamaBackend, "list_running_models", AsyncMock(return_value=[]))
+
+    report = await cli.run_doctor_checks(base_url="http://ollama.test")
+    by_name = {c["name"]: c for c in report["checks"]}
+    assert by_name["ollama_binary"]["status"] == "warn"
+    assert "PID 23635" in by_name["ollama_binary"]["message"]
+    assert "arch -arm64 /usr/local/bin/ollama serve" in by_name["ollama_binary"]["hint"]
 
 
 def test_cli_stats_json_uses_isolated_db(tmp_path, monkeypatch, capsys):

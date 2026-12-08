@@ -342,7 +342,8 @@ async function sendPlaygroundMessage(e) {
     if (ttftMs !== null) parts.push(`TTFT ${fmtMs(ttftMs)}`);
     if (usage) {
       parts.push(`${usage.completion_tokens} tok`);
-      const tps = elapsedMs > 0 ? (usage.completion_tokens / (elapsedMs / 1000)).toFixed(1) : null;
+      const decodeMs = ttftMs !== null && elapsedMs > ttftMs ? elapsedMs - ttftMs : elapsedMs;
+      const tps = decodeMs > 0 ? (usage.completion_tokens / (decodeMs / 1000)).toFixed(1) : null;
       if (tps) parts.push(`~${tps} tok/s`);
     }
     parts.push(`Total ${fmtMs(elapsedMs)}`);

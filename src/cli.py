@@ -54,10 +54,36 @@ def _is_apple_silicon() -> bool:
 
 def _ollama_binary_arch(ollama_path: str) -> str | None:
     try:
-        out = subprocess.check_output(["file", ollama_path], text=True, stderr=subprocess.DEVNULL)
+        resolved = os.path.realpath(ollama_path)
+        out = subprocess.check_output(["file", resolved], text=True, stderr=subprocess.DEVNULL)
         return out.strip()
     except Exception:
         return None
+
+
+def _running_ollama_daemon() -> tuple[int, str] | None:
+    """Return (pid, resolved_exe_path) for a running 'ollama serve' process, if detectable."""
+    try:
+        for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                info = proc.info
+                cmd = info.get("cmdline") or []
+                name = (info.get("name") or "").lower()
+                if name != "ollama" and not (cmd and Path(cmd[0]).name.lower() == "ollama"):
+                    continue
+                if "serve" in cmd or (len(cmd) == 1 and name == "ollama"):
+                    exe = info.get("exe") or (cmd[0] if cmd else None)
+                    if exe:
+                        return info["pid"], os.path.realpath(exe)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except Exception:
+        return None
+    return None
+
+
+def _is_rosetta_binary(arch_info: str | None) -> bool:
+    return bool(arch_info and "x86_64" in arch_info and "arm64" not in arch_info)
 
 
 async def run_doctor_checks(base_url: str | None = None) -> dict:
@@ -76,9 +102,10 @@ async def run_doctor_checks(base_url: str | None = None) -> dict:
         message=f"{platform.system()} ({platform.machine()}) · {ram_gb} GB RAM ({avail_gb} GB free) → recommended default: {recommended_gemma}",
     ))
 
-    # 2. Ollama binary + macOS Rosetta detection
+    # 2. Ollama binary + running daemon macOS Rosetta detection
     ollama_path = shutil.which("ollama")
-    if not ollama_path:
+    running_daemon = _running_ollama_daemon() if platform.system() == "Darwin" else None
+    if not ollama_path and not running_daemon:
         checks.append(DiagnosticCheck(
             name="ollama_binary",
             status="fail",
@@ -86,8 +113,27 @@ async def run_doctor_checks(base_url: str | None = None) -> dict:
             hint="Install Ollama: brew install ollama (macOS) or curl -fsSL https://ollama.com/install.sh | sh (Linux)",
         ))
     else:
-        arch_info = _ollama_binary_arch(ollama_path) if platform.system() == "Darwin" else None
-        if _is_apple_silicon() and arch_info and "x86_64" in arch_info and "arm64" not in arch_info:
+        apple_si = _is_apple_silicon()
+        daemon_pid, daemon_exe = running_daemon if running_daemon else (None, None)
+        daemon_arch = _ollama_binary_arch(daemon_exe) if (apple_si and daemon_exe) else None
+        cli_arch = _ollama_binary_arch(ollama_path) if (apple_si and ollama_path) else None
+
+        if apple_si and daemon_exe and _is_rosetta_binary(daemon_arch):
+            fix_hint = (
+                f"brew services stop ollama && arch -arm64 {ollama_path} serve"
+                if (ollama_path and not _is_rosetta_binary(cli_arch))
+                else "Stop Intel Homebrew Ollama (brew services stop ollama) and install native arm64 Ollama from https://ollama.com/download."
+            )
+            checks.append(DiagnosticCheck(
+                name="ollama_binary",
+                status="warn",
+                message=(
+                    f"Running Ollama daemon (PID {daemon_pid} at {daemon_exe}) is x86_64 (Rosetta) "
+                    "on Apple Silicon — Metal GPU acceleration is disabled (~10x slower)."
+                ),
+                hint=fix_hint,
+            ))
+        elif apple_si and ollama_path and _is_rosetta_binary(cli_arch):
             checks.append(DiagnosticCheck(
                 name="ollama_binary",
                 status="warn",
@@ -95,10 +141,11 @@ async def run_doctor_checks(base_url: str | None = None) -> dict:
                 hint="Install native arm64 Ollama from https://ollama.com/download or native /opt/homebrew.",
             ))
         else:
+            shown = daemon_exe or ollama_path
             checks.append(DiagnosticCheck(
                 name="ollama_binary",
                 status="ok",
-                message=f"Ollama found at {ollama_path}" + (" (native arm64)" if _is_apple_silicon() else ""),
+                message=f"Ollama found at {shown}" + (" (native arm64)" if apple_si else ""),
             ))
 
     # 3. Ollama daemon reachability & pulled models
