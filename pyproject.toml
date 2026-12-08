@@ -1,7 +1,7 @@
 [project]
 name = "localforge"
 version = "0.1.0"
-description = "Local-first ML inference platform — Ollama + HuggingFace + ONNX"
+description = "Your Day-1 local AI workbench — OpenAI-compatible local gateway, observability, and LLM Arena"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
