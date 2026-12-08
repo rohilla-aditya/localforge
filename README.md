@@ -27,6 +27,32 @@ No cloud, no API keys, no data leaving your machine.
 - **Learning how inference serving works.** The code is small and readable: routing, streaming,
   backpressure on disconnect, metrics, migrations. See [DESIGN.md](DESIGN.md).
 
+## Built-in `/ui` workbench
+
+Served directly from FastAPI at `http://localhost:8000/ui` — zero Node build step, works 100% offline.
+
+### Observability dashboard
+Track live `Load / Prefill / Decode` latency phases, decode `tok/s` trends, median/p95 TTFT, GPU VRAM %, and every request in SQLite:
+
+![localforge Observability dashboard](docs/assets/ui_observability.png)
+
+### LLM-as-a-Judge Arena
+Test multiple local models side-by-side on the same prompt and let a judge model score anonymized outputs (`Blind A`, `Blind B`, …) against a structured rubric:
+
+![localforge LLM-as-a-Judge Arena](docs/assets/ui_arena.png)
+
+### Quality vs. Speed Leaderboard & Playground
+<details>
+<summary>View Leaderboard and Playground screenshots</summary>
+
+**Leaderboard — Quality vs. Decode Speed**
+![localforge Leaderboard](docs/assets/ui_leaderboard.png)
+
+**Playground — Local streaming chat with live TTFT & tok/s**
+![localforge Playground](docs/assets/ui_playground.png)
+
+</details>
+
 ## Where localforge fits in the local LLM stack
 
 Local AI tools generally fall into two layers:
