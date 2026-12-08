@@ -320,23 +320,57 @@ curl -s localhost:8000/v1/inference -H 'Content-Type: application/json' \
 | 503 | Ollama isn't running or can't be reached |
 | 500 | Anything else; the message comes from the backend |
 
+## How local inference works: Load, Prefill & Decode
+
+Every local LLM request goes through three distinct phases — the exact three segments shown in `/ui`'s **Observability** tab and stored in `localforge.db`:
+
+![How local LLM inference works: Load, Prefill, and Decode](docs/assets/inference_lifecycle.svg)
+
+```mermaid
+flowchart LR
+    Req["Prompt + History"] --> Load["1. Load<br/>(load_ms)<br/>SSD → RAM/VRAM"]
+    Load --> Prefill["2. Prefill<br/>(prompt_eval_ms)<br/>All N prompt tokens in parallel"]
+    Prefill --> KV[("KV-Cache<br/>(Keys & Values)")]
+    Prefill -- "Token #1 → TTFT" --> Decode["3. Decode Loop<br/>(eval_ms · decode_tps)<br/>1 token at a time"]
+    KV -. "Reused each step" .-> Decode
+    Decode --> Log[("SQLite + /ui")]
+```
+
+1. **Load (`load_ms`, amber)** — Copies model weights from SSD into RAM/VRAM. Only happens on a cold start (after Ollama evicts an idle model). Warm requests skip Load (`~0 ms`).
+2. **Prefill (`prompt_eval_ms`, blue)** — Reads your entire prompt (system message + chat history + user message) **in parallel** in a single GPU matrix-matrix multiply (GEMM), builds the **KV-cache** (saved Key/Value vectors for every input token), and emits **token #1**.
+   - **TTFT (Time to First Token) ≈ `load_ms` + `prompt_eval_ms`.**
+   - **Bottleneck:** GPU **compute (FLOPS)** — fast on Metal/CUDA (hundreds to thousands of prompt tokens/sec).
+3. **Decode (`eval_ms` & `decode_tps`, green)** — Generates every remaining token **one by one** (autoregressively), reading the model's active weights plus the KV-cache on every step.
+   - **Bottleneck:** **Memory bandwidth (GB/s)**, not raw GPU compute:
+     ```text
+     max decode tok/s ≈ Memory Bandwidth (GB/s) ÷ Active Model Size (GB)
+     ```
+   - That's why a ~4.6 GB 7B model jumps from **~3.8 tok/s** on CPU/Rosetta (`0% GPU`) to **~39+ tok/s** on Apple M4 Pro Metal (`100% GPU`), and why MoE models like `gemma4:26b` (~3.8B *active* params per token) decode fast as long as all ~16 GB fits in RAM without swapping.
+
+### Reading your observability metrics
+
+| Metric | Phase | What a high / bad value means | How to fix it |
+|--------|-------|-------------------------------|---------------|
+| `load_ms` | Load | Cold start — model wasn't resident in VRAM yet | Send a second request (model stays warm for 5 min) or use a smaller model |
+| `prompt_eval_ms` | Prefill | Long prompt/chat history, or CPU-only prefill | Trim long context, or ensure `100% GPU` offload |
+| `ttft_ms` | Load + Prefill | Time until the client sees the very first token | Keep model warm + run on GPU |
+| `eval_ms` / `decode_tps` | Decode | Memory-bandwidth bound, swapping, CPU-only, or long thinking | Run `localforge doctor --fix`, pick a RAM-fit model, or set `"think": false` |
+
 ### Slow responses?
 
-Check these in order:
+Start with the built-in diagnostic (and auto-fixer):
 
-1. **On an Apple Silicon Mac, is Ollama native?** `file $(which ollama)` should say `arm64`. If it says
-   `x86_64`, Ollama is running under Rosetta and can't use the GPU, which makes it around 10x slower.
-   This happens when Homebrew was installed from a Rosetta terminal (it lives in `/usr/local` instead
-   of `/opt/homebrew`). Install the Ollama app from [ollama.com](https://ollama.com/download), or
-   native Homebrew, instead.
-2. **Is the model on the GPU?** `curl -s localhost:11434/api/ps` shows `size_vram` for each loaded
-   model. 0 means it's running on the CPU.
-3. **Does the model fit in memory?** If the system is swapping, use a smaller model (see
-   [Choosing a model](#choosing-a-model)).
-4. **Is it thinking?** Gemma 4 can spend hundreds of tokens reasoning first. Send `"think": false`
-   when you don't need it.
+```bash
+uv run localforge doctor          # checks RAM, Rosetta x86_64 vs native arm64, GPU VRAM%, and models
+uv run localforge doctor --fix    # automatically switches Rosetta Ollama to native arm64 Metal
+```
 
-The request log's `load_ms`, `prompt_eval_ms` and `decode_tps` columns show where the time goes.
+Or check manually:
+
+1. **Is Ollama running native `arm64` on Apple Silicon?** Even if `/usr/local/bin/ollama` is universal, an Intel Homebrew service (`/usr/local/Cellar/ollama/...`) runs under Rosetta at `0% GPU` (~10× slower). `localforge serve` and `localforge doctor --fix` detect and replace it automatically.
+2. **Is the model on the GPU?** Check the topbar pill in `/ui` (green `100% GPU` vs. amber `0% GPU`), or `curl -s localhost:11434/api/ps`.
+3. **Does the model fit in memory?** If the system is swapping, pick a smaller model in **⬇ Models** (see [Choosing a model](#choosing-a-model)).
+4. **Is it thinking?** Gemma 4 can spend hundreds of tokens reasoning during Decode before printing the final answer. Send `"think": false` (or toggle **Thinking: Off** in Playground) when you just want speed.
 
 ## Model routing
 
