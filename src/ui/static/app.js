@@ -22,6 +22,8 @@ const state = {
 const MODE_DESCRIPTIONS = {
   auto: "Best for your hardware",
   smart: "Auto-route fast vs. deep",
+  verified: "Self-checked higher accuracy",
+  "code-verified": "Syntax-checked coding",
   general: "Everyday chat",
   code: "Coding & review",
   fast: "Fastest replies",
@@ -305,7 +307,16 @@ function populateModelSelect(selectEl, customEl, defaultVal) {
   const aliasOptions = Object.entries(MODE_DESCRIPTIONS).map(([mode, desc]) => {
     const target = mode === "auto" ? state.defaultModel : state.aliases[mode];
     const notPulled = target && state.pulledCount > 0 && !pulledSet.has(target) ? " · not pulled" : "";
-    const suffix = mode === "smart" ? " (fast / code / reasoning)" : (target ? ` (→ ${target}${notPulled})` : "");
+    const suffix =
+      mode === "smart"
+        ? " (fast / code / reasoning)"
+        : mode === "verified"
+          ? " (2-pass critique & refine)"
+          : mode === "code-verified"
+            ? " (AST syntax check + auto-fix)"
+            : target
+              ? ` (→ ${target}${notPulled})`
+              : "";
     return `<option value="${esc(mode)}">${esc(mode)} — ${esc(desc)}${esc(suffix)}</option>`;
   });
 
@@ -551,6 +562,8 @@ async function sendPlaygroundMessage(e) {
       throw err;
     }
 
+    const verifyHeader = res.headers.get("X-Localforge-Verification");
+    const routeHeader = res.headers.get("X-Localforge-Route");
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -595,6 +608,8 @@ async function sendPlaygroundMessage(e) {
       state.pgHistory.push({ role: "assistant", content: answer });
     }
     const parts = [resolvedModel];
+    if (verifyHeader) parts.push(`✓ ${verifyHeader}`);
+    if (routeHeader) parts.push(`⚡ ${routeHeader}`);
     if (ttftMs !== null) parts.push(`TTFT ${fmtMs(ttftMs)}`);
     if (usage) {
       parts.push(`${usage.completion_tokens} tok`);
