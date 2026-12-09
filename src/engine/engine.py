@@ -11,7 +11,9 @@ from src.backends.base import Backend, GenerationResult, GenerationStats, Stream
 from src.backends.ollama import OllamaBackend
 from src.backends.huggingface import HuggingFaceBackend
 from src.backends.gemma4 import Gemma4Backend
+from src.backends.mlx import MLXBackend
 from src.catalog.registry import ROLE_ALIASES, resolve_role_alias
+from src.engine.router import route_smart_model
 from src.hardware import detect_hardware
 from src.models.schemas import DEFAULT_MODEL, InferenceResponse, ModelInfo, Timings, UsageInfo
 
@@ -20,6 +22,7 @@ logger = logging.getLogger(__name__)
 # Model name prefix → backend name
 PREFIX_MAP = {
     "ollama/": "ollama",
+    "mlx/": "mlx",
     "hf/": "huggingface",
     "huggingface/": "huggingface",
     "gemma4": "gemma4",   # gemma4:e4b / gemma4:12b / gemma4:26b
@@ -42,18 +45,46 @@ class InferenceEngine:
         self.backends: dict[str, Backend] = {
             "gemma4":      self._gemma4,
             "ollama":      OllamaBackend(),
+            "mlx":         MLXBackend(),
             "huggingface": HuggingFaceBackend(),
         }
+        self.last_route_reason: str | None = None
 
-    async def resolve_model(self, model: str | None) -> str:
+    async def resolve_model(
+        self,
+        model: str | None,
+        *,
+        prompt: str | None = None,
+        messages: list[dict] | None = None,
+        has_tools: bool = False,
+        has_json_schema: bool = False,
+    ) -> str:
         """
-        Resolve 'auto' (or role aliases: 'general', 'code', 'fast', 'reasoning', 'embed')
-        to a concrete model name:
-          1. Role aliases resolve via ~/.localforge/config.json -> best pulled -> best fitting
-          2. 'auto' checks DEFAULT_MODEL env -> best pulled model fitting RAM -> RAM-selected Gemma 4
+        Resolve 'auto', 'smart' (complexity router), or role aliases
+        ('general', 'code', 'fast', 'reasoning', 'embed') to a concrete model name:
+          1. 'smart' classifies prompt complexity (<1ms) -> fast / code / reasoning / general
+          2. Role aliases resolve via ~/.localforge/config.json -> best pulled -> best fitting
+          3. 'auto' checks DEFAULT_MODEL env -> best pulled model fitting RAM -> RAM-selected Gemma 4
         """
         cleaned = (model or "").strip()
         lower = cleaned.lower()
+        self.last_route_reason = None
+
+        if lower == "smart":
+            try:
+                pulled_ids = {m.id for m in await self.list_all_models()}
+            except Exception:
+                pulled_ids = set()
+            decision = route_smart_model(
+                pulled_ids=pulled_ids,
+                profile=detect_hardware(),
+                prompt=prompt,
+                messages=messages,
+                has_tools=has_tools,
+                has_json_schema=has_json_schema,
+            )
+            self.last_route_reason = f"smart->{decision.target_role}: {decision.reason}"
+            return decision.resolved_model
 
         if lower in ROLE_ALIASES:
             try:
@@ -123,9 +154,11 @@ class InferenceEngine:
         except Exception as e:
             logger.warning("Warmup failed for '%s' (Ollama may not be running yet): %s", model, e)
 
-    async def _traced_generate(self, model: str, call) -> tuple[GenerationResult, str, float, str]:
+    async def _traced_generate(
+        self, model: str, call, *, resolve_ctx: dict | None = None
+    ) -> tuple[GenerationResult, str, float, str]:
         """Run a non-streaming backend call, recording model/backend/stats/errors on the request trace."""
-        resolved_model = await self.resolve_model(model)
+        resolved_model = await self.resolve_model(model, **(resolve_ctx or {}))
         backend, bare_model = self._resolve(resolved_model)
         trace = self._trace(resolved_model, backend)
         start = time.perf_counter()
@@ -140,9 +173,11 @@ class InferenceEngine:
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
         return result, self._backend_name(backend), latency_ms, resolved_model
 
-    async def _traced_stream(self, model: str, call) -> AsyncIterator[StreamChunk]:
+    async def _traced_stream(
+        self, model: str, call, *, resolve_ctx: dict | None = None
+    ) -> AsyncIterator[StreamChunk]:
         """Run a streaming backend call, recording time to first token, stats and errors on the trace."""
-        resolved_model = await self.resolve_model(model)
+        resolved_model = await self.resolve_model(model, **(resolve_ctx or {}))
         backend, bare_model = self._resolve(resolved_model)
         trace = self._trace(resolved_model, backend)
         if trace is not None:
@@ -178,6 +213,7 @@ class InferenceEngine:
                 prompt=prompt, model=bare, temperature=temperature,
                 max_tokens=max_tokens, system=system, think=think, **extra,
             ),
+            resolve_ctx={"prompt": prompt, "has_json_schema": isinstance(response_format, dict)},
         )
         stats = result.stats
         return InferenceResponse(
@@ -213,6 +249,7 @@ class InferenceEngine:
                 prompt=prompt, model=bare, temperature=temperature,
                 max_tokens=max_tokens, system=system, think=think, **extra,
             ),
+            resolve_ctx={"prompt": prompt, "has_json_schema": isinstance(response_format, dict)},
         )
 
     async def chat(
@@ -234,6 +271,11 @@ class InferenceEngine:
                 messages=messages, model=bare, temperature=temperature,
                 max_tokens=max_tokens, think=think, **extra,
             ),
+            resolve_ctx={
+                "messages": messages,
+                "has_tools": bool(tools),
+                "has_json_schema": isinstance(response_format, dict),
+            },
         )
         return result
 
@@ -255,6 +297,11 @@ class InferenceEngine:
                 messages=messages, model=bare, temperature=temperature,
                 max_tokens=max_tokens, think=think, **extra,
             ),
+            resolve_ctx={
+                "messages": messages,
+                "has_tools": bool(tools),
+                "has_json_schema": isinstance(response_format, dict),
+            },
         )
 
     async def embed(

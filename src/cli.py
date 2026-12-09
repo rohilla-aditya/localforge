@@ -40,6 +40,7 @@ from src.catalog.registry import (
     save_aliases,
 )
 from src.hardware import detect_hardware
+from src.tuning import load_tuning_config, recommend_tuning, save_tuning_config
 
 
 @dataclass
@@ -161,14 +162,26 @@ def _stop_ollama_daemon(pid: int, exe_path: str) -> None:
         pass
 
 
-def _spawn_ollama_daemon(binary_path: str, apple_silicon: bool) -> subprocess.Popen:
+def _spawn_ollama_daemon(
+    binary_path: str,
+    apple_silicon: bool,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.Popen:
     """Start `ollama serve` detached in the background, forcing native arm64 on Apple Silicon."""
     cmd = ["arch", "-arm64", binary_path, "serve"] if apple_silicon else [binary_path, "serve"]
+    env = os.environ.copy()
+    tuning_cfg = load_tuning_config()
+    if isinstance(tuning_cfg.get("env"), dict):
+        for k, v in tuning_cfg["env"].items():
+            env.setdefault(str(k), str(v))
+    if extra_env:
+        env.update({str(k): str(v) for k, v in extra_env.items()})
     log_path = Path("/tmp/localforge-ollama.log")
     log_file = open(log_path, "ab")
     try:
         return subprocess.Popen(
             cmd,
+            env=env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -913,6 +926,156 @@ def _cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tune(args: argparse.Namespace) -> int:
+    profile = detect_hardware()
+    rec = recommend_tuning(profile)
+    active = load_tuning_config()
+
+    applied = False
+    restarted_ollama = False
+    if args.apply:
+        cfg_to_save = {
+            "tier": rec.tier,
+            "env": rec.env,
+            "max_ctx_bucket": rec.max_ctx_bucket,
+            "default_keep_alive": rec.default_keep_alive,
+            "bucket_ctx_enabled": True,
+            "apply_sampling_profiles": True,
+        }
+        save_tuning_config(cfg_to_save)
+        active = cfg_to_save
+        applied = True
+
+        if args.restart_ollama:
+            binary = _find_best_ollama_binary()
+            if binary:
+                running = _running_ollama_daemon()
+                if running:
+                    _stop_ollama_daemon(running[0], running[1])
+                _spawn_ollama_daemon(binary, _is_apple_silicon(), extra_env=rec.env)
+                restarted_ollama = True
+
+    if args.json:
+        print(json.dumps({
+            "hardware": profile.to_dict(),
+            "recommended": rec.to_dict(),
+            "active_config": active,
+            "applied": applied,
+            "restarted_ollama": restarted_ollama,
+        }, indent=2))
+        return 0
+
+    print(_color(f"\nlocalforge tune ({profile.chip} · {profile.total_ram_gb} GB RAM · tier={profile.tier})", "1"))
+    print("─" * 78)
+    print("Recommended Ollama runtime environment:")
+    for k, v in rec.env.items():
+        print(f"  export {k}={v}")
+    print(f"\nDynamic context ceiling:  {rec.max_ctx_bucket} tokens (bucketed: 4k/8k/16k/32k)")
+    print(f"Model pin keep_alive:     {rec.default_keep_alive}")
+    if rec.mlx_hint:
+        print(_color("\nApple Silicon MLX speedup (optional native runtime):", "36;1"))
+        print(f"  {rec.mlx_hint}")
+        print("  Then query via model='mlx/mlx-community/Qwen3-8B-4bit' in /v1/chat/completions.")
+    print("\nWhy these help:")
+    for tip in rec.tips:
+        print(f"  • {tip}")
+    if applied:
+        print(_color("\n✓ Saved tuning profile to ~/.localforge/config.json.", "32;1"))
+        if restarted_ollama:
+            print(_color("✓ Restarted Ollama with Flash Attention + KV-cache quantization enabled.", "32;1"))
+        else:
+            print("  Tip: pass `--apply --restart-ollama` to relaunch local Ollama with these env vars now.")
+    else:
+        print("\nRun `localforge tune --apply --restart-ollama` to activate these optimizations.")
+    print()
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from src.api.stats import DEFAULT_BENCH_PROMPT
+    from src.engine.engine import InferenceEngine
+
+    async def _run():
+        engine = InferenceEngine()
+        try:
+            models = list(args.models) if args.models else []
+            if not models:
+                pulled = await engine.list_all_models()
+                chat_models = [
+                    m.id for m in pulled
+                    if not any(tok in m.id.lower() for tok in ("embed", "minilm", "bge-"))
+                ]
+                models = chat_models[:3] if chat_models else ["auto"]
+
+            rows = []
+            for m in models:
+                t0 = time.perf_counter()
+                t_first = None
+                chunks = 0
+                stats = None
+                err = None
+                resolved = m
+                try:
+                    resolved = await engine.resolve_model(m)
+                    async for ch in engine.chat_stream(
+                        model=resolved,
+                        messages=[{"role": "user", "content": args.prompt}],
+                        temperature=0.0,
+                        max_tokens=args.max_tokens,
+                        think=False,
+                    ):
+                        if ch.text or ch.thinking:
+                            if t_first is None:
+                                t_first = time.perf_counter()
+                            chunks += 1
+                        if ch.stats is not None:
+                            stats = ch.stats
+                except Exception as e:
+                    err = str(e)
+                total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                ttft_ms = round((t_first - t0) * 1000.0, 2) if t_first is not None else None
+                comp_tok = (stats.completion_tokens if stats else 0) or chunks
+                decode_tps = stats.decode_tps if stats else None
+                if decode_tps is None and comp_tok and t_first is not None:
+                    decode_tps = round(comp_tok / max(0.001, time.perf_counter() - t_first), 2)
+                rows.append({
+                    "model": resolved,
+                    "success": err is None,
+                    "error": err,
+                    "ttft_ms": ttft_ms,
+                    "decode_tps": decode_tps,
+                    "tokens": comp_tok,
+                    "total_ms": total_ms,
+                })
+            return rows
+        finally:
+            await engine.shutdown()
+
+    prompt = args.prompt or DEFAULT_BENCH_PROMPT
+    args.prompt = prompt
+    rows = asyncio.run(_run())
+
+    if args.json:
+        print(json.dumps({"hardware": detect_hardware().to_dict(), "results": rows}, indent=2))
+        return 0
+
+    profile = detect_hardware()
+    print(_color(f"\nlocalforge bench ({profile.chip} · {profile.total_ram_gb} GB RAM)", "1"))
+    print("─" * 78)
+    print(f"{'Model':<32} {'Decode tok/s':>13} {'TTFT':>10} {'Tokens':>8} {'Total':>10}")
+    print("─" * 78)
+    for r in rows:
+        if not r["success"]:
+            print(f"{r['model']:<32}  ERROR: {r['error']}")
+            continue
+        tps = f"{r['decode_tps']:.1f} tok/s" if r["decode_tps"] is not None else "—"
+        ttft = f"{r['ttft_ms']:.0f}ms" if r["ttft_ms"] is not None else "—"
+        tot = f"{r['total_ms']/1000:.2f}s"
+        print(f"{r['model']:<32} {tps:>13} {ttft:>10} {r['tokens']:>8} {tot:>10}")
+    print()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="localforge",
@@ -961,6 +1124,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_models.add_argument("--ollama-url", default=None, help="Override Ollama URL")
     p_models.add_argument("--json", action="store_true", help="Output JSON")
     p_models.set_defaults(func=_cmd_models)
+
+    p_tune = sub.add_parser("tune", help="Inspect and apply hardware-optimal Flash Attention, KV-cache & MLX tuning")
+    p_tune.add_argument("--apply", action="store_true", help="Persist recommended tuning profile to ~/.localforge/config.json")
+    p_tune.add_argument("--restart-ollama", action="store_true", help="Restart local Ollama with the tuned environment variables")
+    p_tune.add_argument("--json", action="store_true", help="Output JSON tuning report")
+    p_tune.set_defaults(func=_cmd_tune)
+
+    p_bench = sub.add_parser("bench", help="Benchmark TTFT and decode tok/s across local models & runtimes (Ollama / MLX)")
+    p_bench.add_argument("models", nargs="*", help="Models to benchmark (defaults to pulled chat models)")
+    p_bench.add_argument("--prompt", default=None, help="Custom benchmark prompt")
+    p_bench.add_argument("--max-tokens", type=int, default=160, help="Max tokens per model (default: 160)")
+    p_bench.add_argument("--json", action="store_true", help="Output JSON benchmark report")
+    p_bench.set_defaults(func=_cmd_bench)
 
     return parser
 
