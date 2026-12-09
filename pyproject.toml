@@ -1,7 +1,7 @@
 [project]
 name = "localforge"
-version = "0.1.0"
-description = "Your Day-1 local AI workbench — OpenAI-compatible local gateway, observability, and LLM Arena"
+version = "0.2.0"
+description = "Private inferencing workbench — OpenAI-compatible local gateway, hardware tuning, verified modes, evals, local RAG & Arena"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

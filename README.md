@@ -1,11 +1,11 @@
 # localforge
 
-**Your Day-1 local AI workbench — set up, understand, and benchmark open-source LLMs on your Mac or Linux laptop.**
+**Private inferencing workbench — set up, tune, optimize, and benchmark open-source LLMs on your Mac or Linux laptop.**
 
 [![tests](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml/badge.svg)](https://github.com/rohilla-aditya/localforge/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-One lightweight FastAPI service in front of the models on your own machine (Ollama, HuggingFace Transformers, and **Gemma 4**). It gives every local model one OpenAI-compatible HTTP API, automatically verifies native GPU acceleration, logs real `Load / Prefill / Decode` metrics to SQLite, and ships a zero-build `/ui` workbench with a **Playground**, **Observability Dashboard**, and **Blind LLM-as-a-Judge Arena**.
+One lightweight FastAPI service sitting above the local runtimes on your machine (**Ollama**, **Apple Silicon MLX**, HuggingFace Transformers, and **Gemma 4**). It gives every local model one OpenAI-compatible HTTP API, tunes your hardware for higher `tok/s`, lifts small open-source models with self-healing JSON & syntax verification, logs real `Load / Prefill / Decode` metrics to SQLite, and ships a zero-build `/ui` workbench plus personal evals, zero-infra local RAG, and offline git diff reviews.
 
 No cloud, no API keys, no data leaving your machine.
 
@@ -82,7 +82,7 @@ Local AI tools generally fall into two layers:
 | **Open WebUI** | Consumer chat frontend | Full ChatGPT-style web app with user accounts, chat history, and document folders |
 | **`localforge`** | **Local gateway + eval workbench** | **Single-process OpenAI drop-in + zero-config SQLite latency/VRAM observability (`/ui`) + blind LLM-as-a-Judge Arena to benchmark open-source models on your own hardware** |
 
-## Quick start (Day 1 on macOS or Linux)
+## Quick start (macOS or Linux)
 
 You need macOS or Linux, [Ollama](https://ollama.com/), Python 3.11+ and [uv](https://github.com/astral-sh/uv).
 
@@ -123,6 +123,22 @@ uv run localforge upgrade --benchmark
 ```
 
 Point Continue, Cline, or your Python OpenAI SDK at `"model": "code"` or `"model": "general"` once — when you confirm an upgrade, every connected tool uses the newer model automatically.
+
+### What's new in v0.2 — Performance, Quality Boost & Private Workflows
+
+1. **Maximize `tok/s` (`localforge tune`, `localforge bench`, MLX & `model="smart"`):**
+   - `uv run localforge tune --apply --restart-ollama` activates `OLLAMA_FLASH_ATTENTION=1`, tier-matched KV-cache quantization (`q8_0`/`q4_0`), `keep_alive` pinning, stable bucketed `num_ctx`, and per-model sampling defaults.
+   - Native Apple Silicon **`MLXBackend` (`mlx/<model>`)** connects to `mlx_lm.server` (including speculative decoding `--draft-model`) with real TTFT & `tok/s` telemetry.
+   - **`model="smart"`** routes quick prompts to `fast` and escalates coding/reasoning/tool prompts to `code` or `reasoning` in `<1 ms`.
+   - `uv run localforge bench ollama/qwen2.5:7b mlx/mlx-community/Qwen3-8B-4bit` compares TTFT and decode `tok/s` side by side.
+2. **Extract more from small open-source models (Self-Healing JSON/Tools & Verified Modes):**
+   - Automatic JSON Schema & tool-call validation + 1-shot targeted repair on `/v1/chat/completions` (disable anytime via `X-Localforge-Repair: false`).
+   - **`model="code-verified"`** statically checks fenced Python (`ast.parse`) and JSON blocks with zero execution and auto-fixes syntax errors before returning.
+   - **`model="verified"`** runs a 2-pass Draft → Critique & Refine loop for higher accuracy on reasoning tasks.
+3. **High-retention private workflows (zero Docker, 100% offline):**
+   - **Personal Eval Suites (`localforge eval run starter --models a,b`):** Test upgrades on *your own prompts* with deterministic assertions (`contains`, `regex`, `json_schema`, `python_syntax`) before promoting role aliases.
+   - **Zero-Infra Local Hybrid RAG (`localforge index ./my-repo --name repo` & `localforge ask "..." -c repo`):** Pure SQLite FTS5 BM25 + local embeddings fused with Reciprocal Rank Fusion and inline `[path#Lstart-Lend]` citations.
+   - **Private Git Diff Review (`localforge review`):** Review staged or unstaged diffs locally with your `code` model — zero proprietary code leaves your laptop.
 
 Inside **http://localhost:8000/ui**, you can:
 - Click **⬇ Models** to pull hardware-recommended starter models (e.g. `gemma4:12b` + `ollama/qwen2.5:7b`) with live download progress — or run `bash scripts/setup_gemma4.sh` from the terminal.
