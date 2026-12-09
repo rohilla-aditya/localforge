@@ -21,6 +21,7 @@ const state = {
 
 const MODE_DESCRIPTIONS = {
   auto: "Best for your hardware",
+  smart: "Auto-route fast vs. deep",
   general: "Everyday chat",
   code: "Coding & review",
   fast: "Fastest replies",
@@ -304,7 +305,7 @@ function populateModelSelect(selectEl, customEl, defaultVal) {
   const aliasOptions = Object.entries(MODE_DESCRIPTIONS).map(([mode, desc]) => {
     const target = mode === "auto" ? state.defaultModel : state.aliases[mode];
     const notPulled = target && state.pulledCount > 0 && !pulledSet.has(target) ? " · not pulled" : "";
-    const suffix = target ? ` (→ ${target}${notPulled})` : "";
+    const suffix = mode === "smart" ? " (fast / code / reasoning)" : (target ? ` (→ ${target}${notPulled})` : "");
     return `<option value="${esc(mode)}">${esc(mode)} — ${esc(desc)}${esc(suffix)}</option>`;
   });
 

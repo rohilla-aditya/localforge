@@ -15,7 +15,9 @@ from src.backends.base import (
     ModelNotFoundError,
     StreamChunk,
 )
+from src.hardware import detect_hardware
 from src.models.schemas import ModelInfo
+from src.tuning import bucket_num_ctx, estimate_tokens, get_model_sampling_profile, load_tuning_config
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +145,36 @@ class OllamaBackend(Backend):
     # Backend interface (/api/generate)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _apply_tuning(
+        payload: dict,
+        model: str,
+        *,
+        messages: list[dict] | None = None,
+        prompt: str | None = None,
+        system: str | None = None,
+        max_tokens: int = 4096,
+    ) -> dict:
+        """Apply opt-in runtime tuning (keep_alive, bucketed num_ctx, family sampling defaults)."""
+        cfg = load_tuning_config()
+        keep_alive = os.environ.get("OLLAMA_KEEP_ALIVE") or cfg.get("default_keep_alive")
+        if keep_alive and "keep_alive" not in payload:
+            payload["keep_alive"] = keep_alive
+
+        auto_ctx = os.environ.get("LOCALFORGE_AUTO_CTX") == "1" or bool(cfg.get("bucket_ctx_enabled"))
+        opts = payload.setdefault("options", {})
+        if auto_ctx and "num_ctx" not in opts:
+            tier = cfg.get("tier") or detect_hardware().tier
+            est = estimate_tokens(messages=messages, prompt=prompt, system=system)
+            opts["num_ctx"] = bucket_num_ctx(est, max_tokens=max_tokens, tier=tier)
+
+        if cfg.get("apply_sampling_profiles"):
+            profile = get_model_sampling_profile(model)
+            for key in ("top_p", "top_k", "repeat_penalty"):
+                if key in profile and key not in opts:
+                    opts[key] = profile[key]
+        return payload
+
     def _generate_payload(
         self,
         prompt: str,
@@ -165,7 +197,7 @@ class OllamaBackend(Backend):
             payload["think"] = think
         if response_format is not None:
             payload["format"] = response_format
-        return payload
+        return self._apply_tuning(payload, model, prompt=prompt, system=system, max_tokens=max_tokens)
 
     async def generate(
         self,
@@ -380,7 +412,10 @@ class OllamaBackend(Backend):
             payload["format"] = response_format
         if tools:
             payload["tools"] = tools
-        return payload
+        max_tokens = int((options or {}).get("num_predict", 4096))
+        return OllamaBackend._apply_tuning(
+            payload, model, messages=all_messages, system=None, max_tokens=max_tokens
+        )
 
     async def chat_generate(
         self,
