@@ -31,6 +31,8 @@ from src.backends.base import (
     UnsupportedFeatureError,
 )
 from src.engine.engine import _timings
+from src.engine.repair import heal_structured_output, heal_tool_calls
+from src.engine.verified import VERIFIED_MODES, run_verified_chat
 from src.models.openai import (
     AssistantMessage,
     ChatCompletion,
@@ -226,32 +228,72 @@ def _usage(stats: GenerationStats) -> Usage:
 @router.post("/chat/completions", response_model=ChatCompletion, response_model_exclude_none=True)
 async def chat_completions(body: ChatCompletionRequest, request: Request):
     engine = request.app.state.engine
-    resolved_model = await engine.resolve_model(body.model)
+    raw_model = (body.model or "").strip()
+    lower_model = raw_model.lower()
+    hdr_quality = (request.headers.get("x-localforge-quality") or "").strip().lower()
+    quality_mode: str | None = None
+    if lower_model in VERIFIED_MODES:
+        quality_mode = lower_model
+        resolve_target = "code" if quality_mode == "code-verified" else "general"
+    else:
+        if hdr_quality in VERIFIED_MODES:
+            quality_mode = hdr_quality
+        resolve_target = raw_model
+
     trace = current_trace()
-    if trace is not None:  # log the model even if the request is rejected below
-        trace.resolved(resolved_model, engine.backend_name_for(resolved_model))
+    resolved_model: str
+    if resolve_target.lower() != "smart":
+        resolved_model = await engine.resolve_model(resolve_target)
+        if trace is not None:  # log the model even if the request is rejected below
+            trace.resolved(resolved_model, engine.backend_name_for(resolved_model))
+
     _check_supported(body)
+    messages = _messages(body)
+    rf = _response_format(body)
+    tools = _tools(body)
+
+    if resolve_target.lower() == "smart":
+        resolved_model = await engine.resolve_model(
+            resolve_target,
+            messages=messages,
+            has_tools=bool(tools),
+            has_json_schema=isinstance(rf, dict),
+        )
+        if trace is not None:
+            trace.resolved(resolved_model, engine.backend_name_for(resolved_model))
+
     args = dict(
         model=resolved_model,
-        messages=_messages(body),
+        messages=messages,
         temperature=0.7 if body.temperature is None else body.temperature,
         max_tokens=body.max_completion_tokens or body.max_tokens or DEFAULT_MAX_TOKENS,
         think=_think(body),
         stop=_stop(body),
-        response_format=_response_format(body),
-        tools=_tools(body),
+        response_format=rf,
+        tools=tools,
     )
     completion_id = f"chatcmpl-{uuid.uuid4().hex}"
     created = int(time.time())
+    repair_enabled = (request.headers.get("x-localforge-repair") or "true").strip().lower() != "false"
 
     if not body.stream:
+        verification_badge: str | None = None
         try:
-            result = await engine.chat(**args)
+            if quality_mode:
+                result, verification_badge = await run_verified_chat(engine, args, mode=quality_mode)
+            else:
+                result = await engine.chat(**args)
+            if repair_enabled and rf is not None:
+                result, rf_badge = await heal_structured_output(engine, args, result, rf)
+                verification_badge = rf_badge or verification_badge
+            if repair_enabled and tools and result.tool_calls:
+                result, tc_badge = await heal_tool_calls(engine, args, result, tools)
+                verification_badge = tc_badge or verification_badge
         except Exception as e:
             raise backend_error(e) from e
         timings = _timings(result.stats)
         parsed_tool_calls = [ToolCall(**tc) for tc in result.tool_calls] if result.tool_calls else None
-        return ChatCompletion(
+        comp = ChatCompletion(
             id=completion_id,
             created=created,
             model=resolved_model,
@@ -265,6 +307,38 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
             )],
             usage=_usage(result.stats),
             timings=timings.model_dump() if timings else None,
+        )
+        headers = {"X-Localforge-Resolved-Model": resolved_model}
+        if verification_badge:
+            headers["X-Localforge-Verification"] = verification_badge
+        if getattr(engine, "last_route_reason", None):
+            headers["X-Localforge-Route"] = str(engine.last_route_reason)
+        return JSONResponse(comp.model_dump(exclude_none=True), headers=headers)
+
+    include_usage = bool(body.stream_options and body.stream_options.include_usage)
+    if quality_mode:
+        try:
+            result, verification_badge = await run_verified_chat(engine, args, mode=quality_mode)
+            if repair_enabled and rf is not None:
+                result, rf_badge = await heal_structured_output(engine, args, result, rf)
+                verification_badge = rf_badge or verification_badge
+        except Exception as e:
+            raise backend_error(e) from e
+
+        async def _verified_stream_chunks() -> AsyncIterator[StreamChunk]:
+            yield StreamChunk(text=result.text, thinking=result.thinking or "", tool_calls=result.tool_calls)
+            yield StreamChunk(stats=result.stats)
+
+        v_chunks = _verified_stream_chunks()
+        first_v = await anext(v_chunks)
+        headers = {
+            "X-Localforge-Resolved-Model": resolved_model,
+            "X-Localforge-Verification": verification_badge,
+        }
+        return StreamingResponse(
+            _stream_events(v_chunks, first_v, completion_id, created, resolved_model, include_usage),
+            media_type="text/event-stream",
+            headers=headers,
         )
 
     # Wait until the backend accepts the request (Ollama yields an empty chunk once it has
@@ -281,9 +355,11 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         await chunks.aclose()
         raise
 
-    include_usage = bool(body.stream_options and body.stream_options.include_usage)
     events = _stream_events(chunks, first, completion_id, created, resolved_model, include_usage)
-    return StreamingResponse(events, media_type="text/event-stream")
+    headers = {"X-Localforge-Resolved-Model": resolved_model}
+    if getattr(engine, "last_route_reason", None):
+        headers["X-Localforge-Route"] = str(engine.last_route_reason)
+    return StreamingResponse(events, media_type="text/event-stream", headers=headers)
 
 
 def _sse(payload: dict | str) -> str:

@@ -304,7 +304,11 @@ async def test_stop_sequences_are_forwarded(client, log_mock, stop_in, expected)
 async def test_response_format_json_object_and_json_schema(client, log_mock):
     backend = ChatBackend()
     install(backend)
-    r1 = await client.post("/v1/chat/completions", json={**ASK, "response_format": {"type": "json_object"}})
+    r1 = await client.post(
+        "/v1/chat/completions",
+        json={**ASK, "response_format": {"type": "json_object"}},
+        headers={"X-Localforge-Repair": "false"},
+    )
     assert r1.status_code == 200
     assert backend.calls[0]["response_format"] == "json"
 
@@ -312,7 +316,7 @@ async def test_response_format_json_object_and_json_schema(client, log_mock):
     r2 = await client.post("/v1/chat/completions", json={
         **ASK,
         "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}},
-    })
+    }, headers={"X-Localforge-Repair": "false"})
     assert r2.status_code == 200
     assert backend.calls[1]["response_format"] == schema
 
