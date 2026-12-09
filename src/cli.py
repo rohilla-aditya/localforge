@@ -1076,6 +1076,166 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    from src.engine.engine import InferenceEngine
+    from src.evals import get_suite, list_suites, run_eval_suite, save_suite
+
+    if args.eval_action == "list":
+        suites = list_suites()
+        if args.json:
+            print(json.dumps({"suites": suites}, indent=2))
+            return 0
+        print(_color("\nlocalforge eval suites", "1"))
+        print("─" * 78)
+        for s in suites:
+            tag = "[built-in]" if s.get("builtin") else "[custom]"
+            print(f"  {s['name']:<18} {tag:<11} {len(s['cases'])} cases — {s.get('description', '')}")
+        print("\nRun a suite: `localforge eval run starter --models ollama/qwen2.5:7b,ollama/qwen3:8b`\n")
+        return 0
+
+    if args.eval_action == "init":
+        name = args.suite or "my-suite"
+        starter = get_suite("starter")
+        assert starter is not None
+        saved = save_suite({
+            "name": name,
+            "description": f"Personal eval suite '{name}'",
+            "cases": starter["cases"],
+        })
+        print(f"✓ Created custom eval suite '{saved['name']}' under ~/.localforge/evals/{saved['name']}.json")
+        return 0
+
+    suite_name = args.suite or "starter"
+    suite = get_suite(suite_name)
+    if suite is None:
+        print(f"Eval suite '{suite_name}' not found. Run `localforge eval list` to see available suites.", file=sys.stderr)
+        return 1
+
+    models = [m.strip() for m in (args.models or "").split(",") if m.strip()]
+
+    async def _run():
+        engine = InferenceEngine()
+        try:
+            chosen = models
+            if not chosen:
+                pulled = await engine.list_all_models()
+                chat_m = [m.id for m in pulled if not any(t in m.id.lower() for t in ("embed", "minilm", "bge-"))]
+                chosen = chat_m[:2] if chat_m else ["auto"]
+            return await run_eval_suite(engine, suite, chosen)
+        finally:
+            await engine.shutdown()
+
+    report = asyncio.run(_run())
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print(_color(f"\nlocalforge eval — suite '{report['suite']}' ({report['run_id']})", "1"))
+    print("─" * 78)
+    print(f"{'Model':<32} {'Passed':>10} {'Pass %':>9} {'Avg tok/s':>12} {'Avg Latency':>12}")
+    print("─" * 78)
+    for m in report["models"]:
+        tps = f"{m['avg_decode_tps']:.1f}" if m["avg_decode_tps"] is not None else "—"
+        lat = f"{m['avg_latency_ms']/1000:.2f}s" if m["avg_latency_ms"] is not None else "—"
+        print(f"{m['model']:<32} {m['passed']}/{m['total']:>7} {m['pass_rate']:>8.1f}% {tps:>12} {lat:>12}")
+    if report.get("recommendation"):
+        print(_color(f"\n→ {report['recommendation']}\n", "32;1"))
+    return 0
+
+
+def _cmd_index(args: argparse.Namespace) -> int:
+    from src.engine.engine import InferenceEngine
+    from src.knowledge import index_path
+
+    async def _run():
+        engine = InferenceEngine()
+        try:
+            return await index_path(
+                args.name,
+                args.path,
+                engine=engine,
+                use_embeddings=not args.no_embeddings,
+            )
+        finally:
+            await engine.shutdown()
+
+    res = asyncio.run(_run())
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(
+        f"✓ Indexed '{res['collection']}': {res['files_indexed']} files, "
+        f"{res['chunks_indexed']} chunks ({res['mode']})."
+    )
+    return 0
+
+
+def _cmd_ask(args: argparse.Namespace) -> int:
+    from src.engine.engine import InferenceEngine
+    from src.knowledge import ask_collection
+
+    async def _run():
+        engine = InferenceEngine()
+        try:
+            return await ask_collection(
+                engine,
+                args.collection,
+                args.question,
+                model=args.model,
+                top_k=args.top_k,
+            )
+        finally:
+            await engine.shutdown()
+
+    res = asyncio.run(_run())
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0
+    print(f"\n[{res['model']} · collection={res['collection']}]\n")
+    print(res["answer"])
+    print("\nSources:")
+    for c in res["citations"]:
+        print(f"  • {c}")
+    print()
+    return 0
+
+
+def _cmd_review(args: argparse.Namespace) -> int:
+    from src.engine.engine import InferenceEngine
+    from src.review import collect_git_diff, review_diff
+
+    try:
+        diff_text, truncated = collect_git_diff(
+            args.repo, staged=args.staged, base=args.base, max_chars=args.max_chars
+        )
+    except RuntimeError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    if not diff_text.strip():
+        print("No git diff changes to review.")
+        return 0
+
+    async def _run():
+        engine = InferenceEngine()
+        try:
+            return await review_diff(engine, diff_text, model=args.model)
+        finally:
+            await engine.shutdown()
+
+    res = asyncio.run(_run())
+    if args.json:
+        print(json.dumps({**res, "truncated": truncated}, indent=2))
+        return 0
+    print(_color(f"\nlocalforge review ({res['model']} · 100% private)", "1"))
+    if truncated:
+        print(_color("  Note: diff was truncated to fit local context budget.", "33"))
+    print("─" * 78)
+    print(res["review"])
+    print()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="localforge",
@@ -1137,6 +1297,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--max-tokens", type=int, default=160, help="Max tokens per model (default: 160)")
     p_bench.add_argument("--json", action="store_true", help="Output JSON benchmark report")
     p_bench.set_defaults(func=_cmd_bench)
+
+    p_eval = sub.add_parser("eval", help="Run personal eval suites to verify local model upgrades")
+    p_eval.add_argument("eval_action", choices=("list", "init", "run"), help="Action: list, init, or run")
+    p_eval.add_argument("suite", nargs="?", default="starter", help="Suite name (default: starter)")
+    p_eval.add_argument("--models", default=None, help="Comma-separated models to compare (e.g. ollama/qwen2.5:7b,ollama/qwen3:8b)")
+    p_eval.add_argument("--json", action="store_true", help="Output JSON report")
+    p_eval.set_defaults(func=_cmd_eval)
+
+    p_index = sub.add_parser("index", help="Index a local folder/codebase into SQLite FTS5 + embeddings for private RAG")
+    p_index.add_argument("path", help="Local file or folder path to index")
+    p_index.add_argument("--name", default="default", help="Collection name (default: default)")
+    p_index.add_argument("--no-embeddings", action="store_true", help="Index with SQLite FTS5 BM25 only (skip embeddings)")
+    p_index.add_argument("--json", action="store_true", help="Output JSON summary")
+    p_index.set_defaults(func=_cmd_index)
+
+    p_ask = sub.add_parser("ask", help="Ask a question grounded in a local indexed collection with file citations")
+    p_ask.add_argument("question", help="Question to ask")
+    p_ask.add_argument("--collection", "-c", default="default", help="Indexed collection name (default: default)")
+    p_ask.add_argument("--model", "-m", default="auto", help="Model or role alias (default: auto)")
+    p_ask.add_argument("--top-k", type=int, default=5, help="Chunks to retrieve (default: 5)")
+    p_ask.add_argument("--json", action="store_true", help="Output JSON response")
+    p_ask.set_defaults(func=_cmd_ask)
+
+    p_rev = sub.add_parser("review", help="Run a 100% private local code review on your git diff")
+    p_rev.add_argument("--repo", default=".", help="Git repository path (default: current directory)")
+    p_rev.add_argument("--staged", action="store_true", help="Review only staged changes (--cached)")
+    p_rev.add_argument("--base", default=None, help="Diff against a base ref (e.g. main)")
+    p_rev.add_argument("--model", "-m", default="code", help="Model or role alias (default: code)")
+    p_rev.add_argument("--max-chars", type=int, default=16000, help="Max diff characters sent to model")
+    p_rev.add_argument("--json", action="store_true", help="Output JSON review")
+    p_rev.set_defaults(func=_cmd_review)
 
     return parser
 

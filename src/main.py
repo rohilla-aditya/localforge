@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from src.engine.engine import InferenceEngine
 from src.db.logger import close_db, init_db
-from src.api import health, inference, apps, openai_compat, arena, stats, models_mgmt
+from src.api import health, inference, apps, openai_compat, arena, stats, models_mgmt, evals, knowledge
 from src.api.request_log import RequestLogMiddleware, flush_pending_writes
 
 _log_level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
@@ -42,8 +42,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="localforge",
-    description="Local-first ML inference platform — Ollama + HuggingFace",
-    version="0.1.0",
+    description="Private inferencing workbench — OpenAI-compatible local gateway, tuning, evals, RAG & Arena",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -71,6 +71,8 @@ app.include_router(apps.router)
 app.include_router(openai_compat.router)
 app.include_router(arena.router)
 app.include_router(stats.router)
+app.include_router(evals.router)
+app.include_router(knowledge.router)
 
 app.add_exception_handler(openai_compat.OpenAIError, openai_compat.openai_error_handler)
 app.add_exception_handler(RequestValidationError, openai_compat.validation_error_handler)
@@ -87,4 +89,4 @@ async def ui_index() -> FileResponse:
 
 @app.get("/")
 async def root():
-    return {"service": "localforge", "version": "0.1.0", "docs": "/docs", "ui": "/ui"}
+    return {"service": "localforge", "version": "0.2.0", "docs": "/docs", "ui": "/ui"}
