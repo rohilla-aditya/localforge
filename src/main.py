@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -32,9 +33,18 @@ async def lifespan(app: FastAPI):
     app.state.engine = engine
     await init_db()
     logger.info("Database initialised.")
+    warmup_task: asyncio.Task | None = None
+    if os.environ.get("LOCALFORGE_WARMUP") == "1":
+        warmup_task = asyncio.create_task(engine.warmup())
     yield
     # Shutdown
     logger.info("Shutting down localforge…")
+    if warmup_task is not None and not warmup_task.done():
+        warmup_task.cancel()
+        try:
+            await warmup_task
+        except asyncio.CancelledError:
+            pass
     await engine.shutdown()
     await flush_pending_writes()
     await close_db()

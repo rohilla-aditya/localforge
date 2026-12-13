@@ -11,8 +11,8 @@ from pydantic import BaseModel, Field
 
 from src.catalog.registry import recommend_for_hardware
 from src.db import logger as db_logger
-from src.hardware import detect_hardware
-from src.tuning import load_tuning_config, recommend_tuning
+from src.hardware import bandwidth_efficiency_pct, detect_hardware, estimate_roofline_tps
+from src.tuning import get_model_active_weights_gb, load_tuning_config, recommend_tuning
 
 router = APIRouter(prefix="/v1", tags=["observability"])
 
@@ -124,12 +124,15 @@ async def system_tuning(request: Request) -> dict:
     engine = request.app.state.engine
     mlx_backend = engine.backends.get("mlx") if hasattr(engine, "backends") else None
     mlx_healthy = await mlx_backend.health_check() if mlx_backend is not None else False
+    llama_backend = engine.backends.get("llamacpp") if hasattr(engine, "backends") else None
+    llama_healthy = await llama_backend.health_check() if llama_backend is not None else False
     perf = engine.performance_snapshot() if hasattr(engine, "performance_snapshot") else None
     return {
         "host": profile.to_dict(),
         "recommended": rec.to_dict(),
         "active_config": load_tuning_config(),
         "mlx_running": mlx_healthy,
+        "llamacpp_running": llama_healthy,
         "performance": perf,
     }
 
@@ -194,6 +197,9 @@ async def run_benchmark(body: BenchRequest, request: Request) -> dict:
             if final_stats and final_stats.prompt_eval_ms and prompt_tokens
             else None
         )
+        active_w_gb = get_model_active_weights_gb(resolved)
+        roofline_tps = estimate_roofline_tps(active_w_gb, profile.memory_bandwidth_gbps)
+        bw_eff = bandwidth_efficiency_pct(decode_tps, roofline_tps)
         results.append({
             "requested_model": req_model,
             "model": resolved,
@@ -208,6 +214,9 @@ async def run_benchmark(body: BenchRequest, request: Request) -> dict:
             "completion_tokens": completion_tokens,
             "prefill_tps": prefill_tps,
             "decode_tps": decode_tps,
+            "active_weights_gb": active_w_gb,
+            "roofline_tps": roofline_tps,
+            "bandwidth_efficiency_pct": bw_eff,
         })
 
     succeeded = [r for r in results if r["success"] and r["decode_tps"] is not None]

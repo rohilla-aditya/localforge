@@ -39,8 +39,8 @@ from src.catalog.registry import (
     refresh_catalog,
     save_aliases,
 )
-from src.hardware import detect_hardware
-from src.tuning import load_tuning_config, recommend_tuning, save_tuning_config
+from src.hardware import bandwidth_efficiency_pct, detect_hardware, estimate_roofline_tps
+from src.tuning import get_model_active_weights_gb, load_tuning_config, recommend_tuning, save_tuning_config
 
 
 @dataclass
@@ -498,6 +498,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         os.environ["DEFAULT_MODEL"] = args.model
     if args.log_level:
         os.environ["LOG_LEVEL"] = args.log_level.upper()
+    if getattr(args, "warmup", False):
+        os.environ["LOCALFORGE_WARMUP"] = "1"
 
     if not args.no_auto_ollama:
         result = asyncio.run(ensure_optimal_ollama())
@@ -938,6 +940,9 @@ def _cmd_tune(args: argparse.Namespace) -> int:
             "tier": rec.tier,
             "env": rec.env,
             "max_ctx_bucket": rec.max_ctx_bucket,
+            "num_batch": rec.recommended_num_batch,
+            "num_thread": rec.recommended_num_thread,
+            "pin_perf_cores": bool(rec.recommended_num_thread),
             "default_keep_alive": rec.default_keep_alive,
             "bucket_ctx_enabled": True,
             "apply_sampling_profiles": True,
@@ -965,17 +970,25 @@ def _cmd_tune(args: argparse.Namespace) -> int:
         }, indent=2))
         return 0
 
-    print(_color(f"\nlocalforge tune ({profile.chip} · {profile.total_ram_gb} GB RAM · tier={profile.tier})", "1"))
+    bw_str = f" · ~{profile.memory_bandwidth_gbps:.0f} GB/s" if profile.memory_bandwidth_gbps else ""
+    pcore_str = f" · {profile.perf_cores} P-cores" if profile.perf_cores else ""
+    print(_color(f"\nlocalforge tune ({profile.chip} · {profile.total_ram_gb} GB RAM{pcore_str}{bw_str})", "1"))
     print("─" * 78)
     print("Recommended Ollama runtime environment:")
     for k, v in rec.env.items():
         print(f"  export {k}={v}")
-    print(f"\nDynamic context ceiling:  {rec.max_ctx_bucket} tokens (bucketed: 4k/8k/16k/32k)")
+    print(f"\nDynamic context ceiling:  {rec.max_ctx_bucket} tokens (sticky buckets: 4k/8k/16k/32k)")
+    print(f"Prefill batch size:       num_batch={rec.recommended_num_batch}")
+    if rec.recommended_num_thread:
+        print(f"Performance-core threads: num_thread={rec.recommended_num_thread} (P-cores only)")
     print(f"Model pin keep_alive:     {rec.default_keep_alive}")
     if rec.mlx_hint:
-        print(_color("\nApple Silicon MLX speedup (optional native runtime):", "36;1"))
+        print(_color("\nApple Silicon MLX + speculative decoding (1.5×–2.2× tok/s):", "36;1"))
         print(f"  {rec.mlx_hint}")
-        print("  Then query via model='mlx/mlx-community/Qwen3-8B-4bit' in /v1/chat/completions.")
+        print("  Query via model='mlx/mlx-community/Qwen3-8B-4bit'.")
+    print(_color("\nllama-server + speculative decoding (optional native runtime):", "36;1"))
+    print(f"  {rec.llamacpp_hint}")
+    print("  Query via model='llamacpp/<model>'.")
     print("\nWhy these help:")
     for tip in rec.tips:
         print(f"  • {tip}")
@@ -994,6 +1007,111 @@ def _cmd_tune(args: argparse.Namespace) -> int:
 def _cmd_bench(args: argparse.Namespace) -> int:
     from src.api.stats import DEFAULT_BENCH_PROMPT
     from src.engine.engine import InferenceEngine
+
+    profile = detect_hardware()
+    prompt = args.prompt or DEFAULT_BENCH_PROMPT
+    args.prompt = prompt
+
+    async def _run_sweep():
+        engine = InferenceEngine()
+        orig_cfg = load_tuning_config()
+        try:
+            target = args.models[0] if args.models else "auto"
+            resolved = await engine.resolve_model(target)
+            configs = [
+                ("num_batch=512  think=off", {"num_batch": 512}, False),
+                ("num_batch=1024 think=off", {"num_batch": 1024}, False),
+                ("num_batch=2048 think=off", {"num_batch": 2048}, False),
+                ("num_batch=1024 think=on", {"num_batch": 1024}, True),
+            ]
+            sweep_rows = []
+            for label, overrides, think_flag in configs:
+                save_tuning_config({**orig_cfg, **overrides, "bucket_ctx_enabled": True})
+                t0 = time.perf_counter()
+                t_first = None
+                chunks = 0
+                stats = None
+                err = None
+                try:
+                    async for ch in engine.chat_stream(
+                        model=resolved,
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=0.0,
+                        max_tokens=args.max_tokens,
+                        think=think_flag,
+                    ):
+                        if ch.text or ch.thinking:
+                            if t_first is None:
+                                t_first = time.perf_counter()
+                            chunks += 1
+                        if ch.stats is not None:
+                            stats = ch.stats
+                except Exception as e:
+                    err = str(e)
+                total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                ttft_ms = round((t_first - t0) * 1000.0, 2) if t_first is not None else None
+                comp_tok = (stats.completion_tokens if stats else 0) or chunks
+                decode_tps = stats.decode_tps if stats else None
+                if decode_tps is None and comp_tok and t_first is not None:
+                    decode_tps = round(comp_tok / max(0.001, time.perf_counter() - t_first), 2)
+                sweep_rows.append({
+                    "label": label,
+                    "model": resolved,
+                    "num_batch": overrides["num_batch"],
+                    "think": think_flag,
+                    "success": err is None,
+                    "error": err,
+                    "ttft_ms": ttft_ms,
+                    "decode_tps": decode_tps,
+                    "tokens": comp_tok,
+                    "total_ms": total_ms,
+                })
+            return resolved, sweep_rows, orig_cfg
+        finally:
+            await engine.shutdown()
+
+    if getattr(args, "sweep", False):
+        resolved, sweep_rows, orig_cfg = asyncio.run(_run_sweep())
+        ok_rows = [r for r in sweep_rows if r["success"] and r["decode_tps"] is not None]
+        best = max(ok_rows, key=lambda r: (r["decode_tps"], -(r["ttft_ms"] or 999999))) if ok_rows else None
+        saved_best = False
+        if best and getattr(args, "save", False):
+            save_tuning_config({**orig_cfg, "num_batch": best["num_batch"], "bucket_ctx_enabled": True})
+            saved_best = True
+        else:
+            save_tuning_config(orig_cfg)
+
+        if args.json:
+            print(json.dumps({
+                "hardware": profile.to_dict(),
+                "model": resolved,
+                "best": best,
+                "saved": saved_best,
+                "results": sweep_rows,
+            }, indent=2))
+            return 0
+
+        print(_color(f"\nlocalforge bench --sweep ({resolved} on {profile.chip})", "1"))
+        print("─" * 82)
+        print(f"{'Configuration':<28} {'Decode tok/s':>13} {'TTFT':>10} {'Tokens':>8} {'Total':>10}")
+        print("─" * 82)
+        for r in sweep_rows:
+            if not r["success"]:
+                print(f"{r['label']:<28}  ERROR: {r['error']}")
+                continue
+            tps = f"{r['decode_tps']:.1f} tok/s" if r["decode_tps"] is not None else "—"
+            ttft = f"{r['ttft_ms']:.0f}ms" if r["ttft_ms"] is not None else "—"
+            tot = f"{r['total_ms']/1000:.2f}s"
+            mark = " ★" if best and r["label"] == best["label"] else ""
+            print(f"{r['label']:<28} {tps:>13} {ttft:>10} {r['tokens']:>8} {tot:>10}{mark}")
+        if best:
+            msg = f"Fastest config: {best['label']} ({best['decode_tps']:.1f} tok/s)"
+            print(_color(f"\n→ {msg}", "32;1"))
+            if saved_best:
+                print(_color(f"✓ Persisted num_batch={best['num_batch']} to ~/.localforge/config.json.\n", "32"))
+            else:
+                print("  Pass `--save` to persist the winning num_batch into ~/.localforge/config.json.\n")
+        return 0
 
     async def _run():
         engine = InferenceEngine()
@@ -1038,12 +1156,17 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 decode_tps = stats.decode_tps if stats else None
                 if decode_tps is None and comp_tok and t_first is not None:
                     decode_tps = round(comp_tok / max(0.001, time.perf_counter() - t_first), 2)
+                active_w = get_model_active_weights_gb(resolved)
+                roofline = estimate_roofline_tps(active_w, profile.memory_bandwidth_gbps)
+                bw_eff = bandwidth_efficiency_pct(decode_tps, roofline)
                 rows.append({
                     "model": resolved,
                     "success": err is None,
                     "error": err,
                     "ttft_ms": ttft_ms,
                     "decode_tps": decode_tps,
+                    "roofline_tps": roofline,
+                    "bandwidth_efficiency_pct": bw_eff,
                     "tokens": comp_tok,
                     "total_ms": total_ms,
                 })
@@ -1051,27 +1174,27 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         finally:
             await engine.shutdown()
 
-    prompt = args.prompt or DEFAULT_BENCH_PROMPT
-    args.prompt = prompt
     rows = asyncio.run(_run())
 
     if args.json:
-        print(json.dumps({"hardware": detect_hardware().to_dict(), "results": rows}, indent=2))
+        print(json.dumps({"hardware": profile.to_dict(), "results": rows}, indent=2))
         return 0
 
-    profile = detect_hardware()
-    print(_color(f"\nlocalforge bench ({profile.chip} · {profile.total_ram_gb} GB RAM)", "1"))
-    print("─" * 78)
-    print(f"{'Model':<32} {'Decode tok/s':>13} {'TTFT':>10} {'Tokens':>8} {'Total':>10}")
-    print("─" * 78)
+    bw_note = f" · ~{profile.memory_bandwidth_gbps:.0f} GB/s" if profile.memory_bandwidth_gbps else ""
+    print(_color(f"\nlocalforge bench ({profile.chip} · {profile.total_ram_gb} GB RAM{bw_note})", "1"))
+    print("─" * 88)
+    print(f"{'Model':<28} {'Decode tok/s':>13} {'Roofline':>12} {'BW Eff':>8} {'TTFT':>9} {'Total':>9}")
+    print("─" * 88)
     for r in rows:
         if not r["success"]:
-            print(f"{r['model']:<32}  ERROR: {r['error']}")
+            print(f"{r['model']:<28}  ERROR: {r['error']}")
             continue
         tps = f"{r['decode_tps']:.1f} tok/s" if r["decode_tps"] is not None else "—"
+        roof = f"~{r['roofline_tps']:.0f} tok/s" if r["roofline_tps"] is not None else "—"
+        eff = f"{r['bandwidth_efficiency_pct']:.0f}%" if r["bandwidth_efficiency_pct"] is not None else "—"
         ttft = f"{r['ttft_ms']:.0f}ms" if r["ttft_ms"] is not None else "—"
         tot = f"{r['total_ms']/1000:.2f}s"
-        print(f"{r['model']:<32} {tps:>13} {ttft:>10} {r['tokens']:>8} {tot:>10}")
+        print(f"{r['model']:<28} {tps:>13} {roof:>12} {eff:>8} {ttft:>9} {tot:>9}")
     print()
     return 0
 
@@ -1272,6 +1395,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--model", default=None, help="Set DEFAULT_MODEL for this session")
     p_srv.add_argument("--log-level", default=None, help="Logging level (INFO, DEBUG, WARNING)")
     p_srv.add_argument("--no-auto-ollama", action="store_true", help="Do not auto-start or restart local Ollama")
+    p_srv.add_argument("--warmup", action="store_true", help="Pre-load the default model into VRAM in the background on startup")
     p_srv.add_argument("--open", action="store_true", help="Open http://127.0.0.1:<port>/ui in your browser")
     p_srv.set_defaults(func=_cmd_serve)
 
@@ -1291,10 +1415,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--json", action="store_true", help="Output JSON tuning report")
     p_tune.set_defaults(func=_cmd_tune)
 
-    p_bench = sub.add_parser("bench", help="Benchmark TTFT and decode tok/s across local models & runtimes (Ollama / MLX)")
+    p_bench = sub.add_parser("bench", help="Benchmark TTFT, decode tok/s & bandwidth efficiency across local models/runtimes")
     p_bench.add_argument("models", nargs="*", help="Models to benchmark (defaults to pulled chat models)")
     p_bench.add_argument("--prompt", default=None, help="Custom benchmark prompt")
     p_bench.add_argument("--max-tokens", type=int, default=160, help="Max tokens per model (default: 160)")
+    p_bench.add_argument("--sweep", action="store_true", help="Empirically sweep num_batch & think modes to find fastest settings")
+    p_bench.add_argument("--save", action="store_true", help="With --sweep, save the fastest num_batch to ~/.localforge/config.json")
     p_bench.add_argument("--json", action="store_true", help="Output JSON benchmark report")
     p_bench.set_defaults(func=_cmd_bench)
 

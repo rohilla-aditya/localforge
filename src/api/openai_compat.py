@@ -263,12 +263,21 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         if trace is not None:
             trace.resolved(resolved_model, engine.backend_name_for(resolved_model))
 
+    explicit_think = _think(body)
+    effective_think = explicit_think
+    adaptive_think_applied = False
+    if effective_think is None and resolve_target.lower() == "smart":
+        rec_think = getattr(engine, "last_recommended_think", None)
+        if isinstance(rec_think, bool):
+            effective_think = rec_think
+            adaptive_think_applied = True
+
     args = dict(
         model=resolved_model,
         messages=messages,
         temperature=0.7 if body.temperature is None else body.temperature,
         max_tokens=body.max_completion_tokens or body.max_tokens or DEFAULT_MAX_TOKENS,
-        think=_think(body),
+        think=effective_think,
         stop=_stop(body),
         response_format=rf,
         tools=tools,
@@ -352,6 +361,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
             headers["X-Localforge-Cache"] = cache_status
         if getattr(engine, "last_route_reason", None):
             headers["X-Localforge-Route"] = str(engine.last_route_reason)
+        if adaptive_think_applied:
+            headers["X-Localforge-Think"] = "on" if effective_think else "off"
         q_wait = getattr(engine, "last_queue_wait_ms", 0.0)
         if isinstance(q_wait, (int, float)) and q_wait > 0:
             headers["X-Localforge-Queue-Wait-Ms"] = f"{q_wait:.2f}"
@@ -401,6 +412,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     headers = {"X-Localforge-Resolved-Model": resolved_model}
     if getattr(engine, "last_route_reason", None):
         headers["X-Localforge-Route"] = str(engine.last_route_reason)
+    if adaptive_think_applied:
+        headers["X-Localforge-Think"] = "on" if effective_think else "off"
     return StreamingResponse(events, media_type="text/event-stream", headers=headers)
 
 
@@ -412,11 +425,16 @@ async def _stream_events(
     chunks: AsyncIterator[StreamChunk], first: StreamChunk,
     completion_id: str, created: int, model: str, include_usage: bool,
 ) -> AsyncIterator[str]:
+    # Pre-serialize the invariant SSE JSON prefix once per stream to cut per-token CPU overhead at 100-250 tok/s.
+    envelope_prefix = (
+        f'data: {{"id":{json.dumps(completion_id)},"object":"chat.completion.chunk",'
+        f'"created":{created},"model":{json.dumps(model)},"choices":[{{"index":0,"delta":'
+    )
+
     def event(delta: dict, finish_reason: str | None = None) -> str:
-        return _sse({
-            "id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
-        })
+        delta_s = json.dumps(delta, separators=(",", ":"))
+        fr_s = "null" if finish_reason is None else json.dumps(finish_reason)
+        return f'{envelope_prefix}{delta_s},"finish_reason":{fr_s}}}]}}\n\n'
 
     tool_call_index = 0
     saw_tool_calls = False

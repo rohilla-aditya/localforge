@@ -11,6 +11,7 @@ from src.backends.base import Backend, GenerationResult, GenerationStats, Stream
 from src.backends.ollama import OllamaBackend
 from src.backends.huggingface import HuggingFaceBackend
 from src.backends.gemma4 import Gemma4Backend
+from src.backends.llamacpp import LlamaCppBackend
 from src.backends.mlx import MLXBackend
 from src.catalog.registry import ROLE_ALIASES, resolve_role_alias
 from src.engine.cache import TTLLRUCache, make_embedding_cache_key
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 PREFIX_MAP = {
     "ollama/": "ollama",
     "mlx/": "mlx",
+    "llamacpp/": "llamacpp",
     "hf/": "huggingface",
     "huggingface/": "huggingface",
     "gemma4": "gemma4",   # gemma4:e4b / gemma4:12b / gemma4:26b
@@ -48,9 +50,11 @@ class InferenceEngine:
             "gemma4":      self._gemma4,
             "ollama":      OllamaBackend(),
             "mlx":         MLXBackend(),
+            "llamacpp":    LlamaCppBackend(),
             "huggingface": HuggingFaceBackend(),
         }
         self.last_route_reason: str | None = None
+        self.last_recommended_think: bool | None = None
         self.last_queue_wait_ms: float = 0.0
 
         # TTL-cached parallel model discovery (eliminates per-request /api/tags + MLX probes)
@@ -116,6 +120,7 @@ class InferenceEngine:
         cleaned = (model or "").strip()
         lower = cleaned.lower()
         self.last_route_reason = None
+        self.last_recommended_think = None
 
         if lower == "smart":
             try:
@@ -131,6 +136,7 @@ class InferenceEngine:
                 has_json_schema=has_json_schema,
             )
             self.last_route_reason = f"smart->{decision.target_role}: {decision.reason}"
+            self.last_recommended_think = decision.recommended_think
             return decision.resolved_model
 
         if lower in ROLE_ALIASES:
