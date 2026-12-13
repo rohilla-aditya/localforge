@@ -19,6 +19,7 @@ from src.catalog.registry import (
     save_aliases,
 )
 from src.hardware import HardwareProfile, classify_tier, detect_hardware
+from src.tuning import reset_sticky_ctx
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/models", tags=["models"])
@@ -167,6 +168,7 @@ async def unload_model(body: ModelActionRequest, request: Request) -> dict:
         raise http_error(e) from e
     if hasattr(engine, "invalidate_model_cache"):
         engine.invalidate_model_cache()
+    reset_sticky_ctx(bare)
     return {"unloaded": True, "model": body.model}
 
 

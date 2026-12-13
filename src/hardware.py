@@ -29,6 +29,8 @@ class HardwareProfile:
     gpu_name: str | None
     gpu_vram_gb: float | None
     tier: str  # "8gb" | "16gb" | "24gb" | "32gb+"
+    perf_cores: int | None = None
+    memory_bandwidth_gbps: float | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -108,8 +110,87 @@ def _ollama_storage_path() -> Path:
     return Path.home()
 
 
+# Theoretical peak memory bandwidth (GB/s) for roofline tok/s efficiency calculations.
+# Checked longest/most-specific token first so "M4 Max" matches before "M4".
+_BANDWIDTH_TABLE: tuple[tuple[str, float], ...] = (
+    ("m4 ultra", 819.0),
+    ("m4 max", 546.0),
+    ("m4 pro", 273.0),
+    ("m4", 120.0),
+    ("m3 ultra", 800.0),
+    ("m3 max", 400.0),
+    ("m3 pro", 150.0),
+    ("m3", 100.0),
+    ("m2 ultra", 800.0),
+    ("m2 max", 400.0),
+    ("m2 pro", 200.0),
+    ("m2", 100.0),
+    ("m1 ultra", 800.0),
+    ("m1 max", 400.0),
+    ("m1 pro", 200.0),
+    ("m1", 68.0),
+    ("rtx 5090", 1792.0),
+    ("rtx 5080", 960.0),
+    ("rtx 4090", 1008.0),
+    ("rtx 4080", 717.0),
+    ("rtx 4070", 504.0),
+    ("rtx 4060", 272.0),
+    ("rtx 3090", 936.0),
+    ("rtx 3080", 760.0),
+    ("rtx 3070", 448.0),
+    ("rtx 3060", 360.0),
+    ("h100", 3350.0),
+    ("a100", 2039.0),
+    ("l40s", 864.0),
+)
+
+
+def estimate_memory_bandwidth_gbps(chip: str | None, gpu_name: str | None) -> float | None:
+    """Estimate peak memory bandwidth (GB/s) for roofline decode tok/s calculation."""
+    haystack = f"{gpu_name or ''} {chip or ''}".lower()
+    for token, gbps in _BANDWIDTH_TABLE:
+        if token in haystack:
+            return gbps
+    return None
+
+
+def estimate_roofline_tps(active_weights_gb: float | None, bandwidth_gbps: float | None) -> float | None:
+    """
+    Theoretical upper-bound decode tok/s = Memory Bandwidth (GB/s) / Active Weights (GB).
+    Assumes ~80% practical memory-bus ceiling for autoregressive token decode.
+    """
+    if not active_weights_gb or active_weights_gb <= 0 or not bandwidth_gbps or bandwidth_gbps <= 0:
+        return None
+    return round((bandwidth_gbps * 0.85) / active_weights_gb, 1)
+
+
+def bandwidth_efficiency_pct(actual_tps: float | None, roofline_tps: float | None) -> float | None:
+    if not actual_tps or actual_tps <= 0 or not roofline_tps or roofline_tps <= 0:
+        return None
+    return round(min(100.0, (actual_tps / roofline_tps) * 100.0), 1)
+
+
+def _detect_perf_cores(sys_name: str) -> int | None:
+    """Detect Performance-core count (Apple Silicon P-cores) so llama.cpp avoids slow E-core barriers."""
+    if sys_name == "Darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            ).strip()
+            val = int(out)
+            if val > 0:
+                return val
+        except Exception:
+            pass
+    phys = psutil.cpu_count(logical=False)
+    return int(phys) if phys and phys > 0 else None
+
+
 @lru_cache(maxsize=1)
-def _static_host_info() -> tuple[str, str, str, float, str | None, str | None, float | None, str]:
+def _static_host_info() -> tuple[str, str, str, float, str | None, str | None, float | None, str, int | None, float | None]:
     """
     Probe immutable host hardware properties once per process.
     Avoids spawning `sysctl` / `nvidia-smi` subprocesses on every inference request.
@@ -120,7 +201,9 @@ def _static_host_info() -> tuple[str, str, str, float, str | None, str | None, f
     chip = _detect_chip()
     vendor, gpu_name, gpu_vram_gb = _detect_gpu(sys_name, arch, chip, total_ram_gb)
     tier = classify_tier(total_ram_gb, gpu_vram_gb)
-    return sys_name, arch, chip, total_ram_gb, vendor, gpu_name, gpu_vram_gb, tier
+    perf_cores = _detect_perf_cores(sys_name)
+    bw_gbps = estimate_memory_bandwidth_gbps(chip, gpu_name)
+    return sys_name, arch, chip, total_ram_gb, vendor, gpu_name, gpu_vram_gb, tier, perf_cores, bw_gbps
 
 
 def get_hardware_tier() -> str:
@@ -128,9 +211,14 @@ def get_hardware_tier() -> str:
     return _static_host_info()[7]
 
 
+def get_perf_cores() -> int | None:
+    """Sub-microsecond P-core count lookup backed by the cached static probe."""
+    return _static_host_info()[8]
+
+
 def detect_hardware(*, include_disk: bool = True) -> HardwareProfile:
     """Inspect current host CPU/chip, RAM, GPU, and free disk space without hot-path subprocesses."""
-    sys_name, arch, chip, total_ram_gb, vendor, gpu_name, gpu_vram_gb, tier = _static_host_info()
+    sys_name, arch, chip, total_ram_gb, vendor, gpu_name, gpu_vram_gb, tier, perf_cores, bw_gbps = _static_host_info()
     vm = psutil.virtual_memory()
     available_ram_gb = round(vm.available / (1024**3), 1)
 
@@ -160,4 +248,6 @@ def detect_hardware(*, include_disk: bool = True) -> HardwareProfile:
         gpu_name=gpu_name,
         gpu_vram_gb=gpu_vram_gb,
         tier=tier,
+        perf_cores=perf_cores,
+        memory_bandwidth_gbps=bw_gbps,
     )

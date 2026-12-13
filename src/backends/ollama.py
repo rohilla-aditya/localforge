@@ -15,9 +15,17 @@ from src.backends.base import (
     ModelNotFoundError,
     StreamChunk,
 )
-from src.hardware import get_hardware_tier
+from src.hardware import get_hardware_tier, get_perf_cores
 from src.models.schemas import ModelInfo
-from src.tuning import bucket_num_ctx, estimate_tokens, get_model_sampling_profile, load_tuning_config
+from src.tuning import (
+    canonicalize_tools,
+    estimate_system_keep_tokens,
+    estimate_tokens,
+    get_model_sampling_profile,
+    load_tuning_config,
+    recommended_num_batch,
+    sticky_num_ctx,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +179,26 @@ class OllamaBackend(Backend):
         if auto_ctx and "num_ctx" not in opts:
             tier = cfg.get("tier") or get_hardware_tier()
             est = estimate_tokens(messages=messages, prompt=prompt, system=system)
-            opts["num_ctx"] = bucket_num_ctx(est, max_tokens=max_tokens, tier=tier)
+            opts["num_ctx"] = sticky_num_ctx(model, est, max_tokens=max_tokens, tier=tier)
+
+        num_batch = cfg.get("num_batch")
+        if num_batch is None and cfg.get("bucket_ctx_enabled"):
+            num_batch = recommended_num_batch(cfg.get("tier") or get_hardware_tier())
+        if num_batch and "num_batch" not in opts:
+            opts["num_batch"] = int(num_batch)
+
+        if cfg.get("pin_perf_cores") and "num_thread" not in opts:
+            p_cores = cfg.get("num_thread") or get_perf_cores()
+            if p_cores:
+                opts["num_thread"] = int(p_cores)
+
+        if auto_ctx and "num_keep" not in opts:
+            keep = estimate_system_keep_tokens(messages=messages, system=system)
+            if keep:
+                opts["num_keep"] = keep
+
+        if payload.get("tools"):
+            payload["tools"] = canonicalize_tools(payload["tools"])
 
         if cfg.get("apply_sampling_profiles"):
             profile = get_model_sampling_profile(model)
