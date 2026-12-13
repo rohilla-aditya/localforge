@@ -22,6 +22,9 @@ def _configure_sqlite(dbapi_conn, _connection_record) -> None:
     cursor = dbapi_conn.cursor()
     try:
         cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA temp_store=MEMORY")
+        cursor.execute("PRAGMA mmap_size=268435456")
         cursor.execute("PRAGMA busy_timeout=5000")
     finally:
         cursor.close()
@@ -134,6 +137,19 @@ async def log_request(
             await session.commit()
     except Exception as e:
         logger.error("Failed to log request to DB: %s", e)
+
+
+async def log_requests_batch(entries: list[dict]) -> None:
+    """Persist multiple request log dicts in a single SQLite transaction."""
+    if not entries:
+        return
+    records = [RequestLog(**item) for item in entries]
+    try:
+        async with AsyncSessionLocal() as session:
+            session.add_all(records)
+            await session.commit()
+    except Exception as e:
+        logger.error("Failed to batch-log %d requests to DB: %s", len(records), e)
 
 
 async def get_recent_logs(limit: int = 100) -> list[RequestLog]:

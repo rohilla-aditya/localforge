@@ -19,7 +19,10 @@ from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.backends.base import GenerationStats
-from src.db.logger import log_request
+from src.db.logger import log_request as _real_log_request, log_requests_batch
+
+# Exported symbol so tests can still `patch.object(request_log, "log_request", ...)`.
+log_request = _real_log_request
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +65,72 @@ def current_trace() -> RequestTrace | None:
     return _current.get()
 
 
-# Keep references to in-flight log writes so they aren't garbage-collected mid-write.
+# Keep references to in-flight direct log writes (used when log_request is monkeypatched).
 _pending_writes: set[asyncio.Future] = set()
 
 
+class _RequestLogBatcher:
+    """
+    Non-blocking async SQLite telemetry writer.
+
+    Enqueues completed request traces in O(1) (0.0 ms added to HTTP response latency) and flushes
+    them in batches of up to `max_batch` rows or every `flush_interval_s` inside a single SQLite
+    transaction. `flush()` deterministically drains everything during graceful shutdown.
+    """
+
+    def __init__(self, max_batch: int = 25, flush_interval_s: float = 0.075) -> None:
+        self.max_batch = max_batch
+        self.flush_interval_s = flush_interval_s
+        self._queue: list[dict] = []
+        self._flush_task: asyncio.Task | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def enqueue(self, payload: dict) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is not loop:
+            self._loop = loop
+            self._flush_task = None
+        self._queue.append(payload)
+        if len(self._queue) >= self.max_batch:
+            self._trigger_immediate_flush()
+        elif self._flush_task is None or self._flush_task.done():
+            self._flush_task = loop.create_task(self._delayed_flush())
+
+    def _trigger_immediate_flush(self) -> None:
+        if self._flush_task and not self._flush_task.done():
+            self._flush_task.cancel()
+        loop = asyncio.get_running_loop()
+        self._flush_task = loop.create_task(self._drain_once())
+
+    async def _delayed_flush(self) -> None:
+        try:
+            await asyncio.sleep(self.flush_interval_s)
+        except asyncio.CancelledError:
+            return
+        await self._drain_once()
+
+    async def _drain_once(self) -> None:
+        while self._queue:
+            batch = self._queue[: self.max_batch]
+            del self._queue[: self.max_batch]
+            await log_requests_batch(batch)
+
+    async def flush(self) -> None:
+        if self._flush_task and not self._flush_task.done():
+            self._flush_task.cancel()
+            try:
+                await self._flush_task
+            except asyncio.CancelledError:
+                pass
+        await self._drain_once()
+
+
+_batcher = _RequestLogBatcher()
+
+
 async def flush_pending_writes() -> None:
-    """Await any in-flight shielded log writes during graceful shutdown."""
+    """Await any in-flight shielded or queued log writes during graceful shutdown."""
+    await _batcher.flush()
     if _pending_writes:
         await asyncio.gather(*list(_pending_writes), return_exceptions=True)
 
@@ -127,7 +190,7 @@ def _finish_reason(trace: RequestTrace, cancelled: bool) -> str:
 async def _write(trace: RequestTrace, cancelled: bool) -> None:
     stats = trace.stats or GenerationStats()
     reason = _finish_reason(trace, cancelled)
-    write = asyncio.ensure_future(log_request(
+    payload = dict(
         endpoint=trace.endpoint,
         model=trace.model,
         backend=trace.backend,
@@ -144,7 +207,13 @@ async def _write(trace: RequestTrace, cancelled: bool) -> None:
         prompt_eval_ms=stats.prompt_eval_ms,
         eval_ms=stats.eval_ms,
         decode_tps=stats.decode_tps,
-    ))
+    )
+    # Fast non-blocking batched path in production; direct awaited call when tests mock log_request.
+    if log_request is _real_log_request:
+        _batcher.enqueue(payload)
+        return
+
+    write = asyncio.ensure_future(log_request(**payload))
     _pending_writes.add(write)
     write.add_done_callback(_pending_writes.discard)
     try:

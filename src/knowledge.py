@@ -13,6 +13,7 @@ import logging
 import math
 import re
 import sqlite3
+import struct
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,22 @@ from typing import Any
 from src.catalog.registry import localforge_home
 
 logger = logging.getLogger(__name__)
+
+# In-memory cache of unpacked float32 vectors per (db_path, collection) to avoid re-reading SQLite BLOBs.
+_VECTOR_CACHE: dict[tuple[str, str], list[tuple[int, tuple[float, ...], float]]] = {}
+
+
+def _pack_vector(vec: list[float]) -> bytes:
+    return struct.pack(f"<{len(vec)}f", *vec)
+
+
+def _unpack_vector(blob: bytes) -> tuple[float, ...]:
+    n = len(blob) // 4
+    return struct.unpack(f"<{n}f", blob)
+
+
+def _norm(vec: tuple[float, ...] | list[float]) -> float:
+    return math.sqrt(sum(x * x for x in vec))
 
 INDEXABLE_EXTENSIONS = {
     ".py", ".md", ".txt", ".rst", ".js", ".ts", ".tsx", ".jsx",
@@ -44,6 +61,8 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(_db_path())
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(
         """
@@ -55,6 +74,7 @@ def _connect() -> sqlite3.Connection:
             end_line INTEGER NOT NULL,
             content TEXT NOT NULL,
             embedding_json TEXT,
+            embedding_blob BLOB,
             indexed_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_chunks_collection ON chunks(collection);
@@ -65,6 +85,10 @@ def _connect() -> sqlite3.Connection:
         );
         """
     )
+    # Migrate older knowledge.db tables that lack embedding_blob.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+    if "embedding_blob" not in cols:
+        conn.execute("ALTER TABLE chunks ADD COLUMN embedding_blob BLOB")
     return conn
 
 
@@ -171,10 +195,11 @@ async def index_path(
             conn.execute("DELETE FROM chunks WHERE collection = ?", (col,))
             conn.execute("DELETE FROM chunks_fts WHERE collection = ?", (col,))
             for (rel, sl, el, content), vec in zip(raw_chunks, embeddings):
+                blob = _pack_vector(vec) if vec is not None else None
                 cur = conn.execute(
-                    "INSERT INTO chunks(collection, file_path, start_line, end_line, content, embedding_json, indexed_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (col, rel, sl, el, content, json.dumps(vec) if vec is not None else None, now),
+                    "INSERT INTO chunks(collection, file_path, start_line, end_line, content, embedding_json, embedding_blob, indexed_at) "
+                    "VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+                    (col, rel, sl, el, content, blob, now),
                 )
                 conn.execute(
                     "INSERT INTO chunks_fts(content, collection, chunk_id) VALUES (?, ?, ?)",
@@ -182,6 +207,7 @@ async def index_path(
                 )
     finally:
         conn.close()
+    _VECTOR_CACHE.pop((str(_db_path()), col), None)
 
     return {
         "collection": col,
@@ -201,7 +227,7 @@ def list_collections() -> list[dict[str, Any]]:
             SELECT collection,
                    COUNT(*) AS chunk_count,
                    COUNT(DISTINCT file_path) AS file_count,
-                   SUM(CASE WHEN embedding_json IS NOT NULL THEN 1 ELSE 0 END) AS embedded_count,
+                   SUM(CASE WHEN embedding_blob IS NOT NULL OR embedding_json IS NOT NULL THEN 1 ELSE 0 END) AS embedded_count,
                    MAX(indexed_at) AS updated_at
             FROM chunks
             GROUP BY collection
@@ -223,6 +249,7 @@ def delete_collection(collection: str) -> bool:
             return cur.rowcount > 0
     finally:
         conn.close()
+        _VECTOR_CACHE.pop((str(_db_path()), col), None)
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -268,26 +295,43 @@ async def search_collection(
             except sqlite3.OperationalError:
                 pass
 
-        # 2. Vector similarity ranking (if chunks have embeddings & engine is available)
+        # 2. Vector similarity ranking (packed float32 BLOBs + in-memory per-collection cache)
         vec_ranks: dict[int, int] = {}
         if engine is not None:
-            vec_rows = conn.execute(
-                "SELECT id, embedding_json FROM chunks WHERE collection = ? AND embedding_json IS NOT NULL",
-                (col,),
-            ).fetchall()
-            if vec_rows:
+            cache_key = (str(_db_path()), col)
+            cached_vecs = _VECTOR_CACHE.get(cache_key)
+            if cached_vecs is None:
+                vec_rows = conn.execute(
+                    "SELECT id, embedding_blob, embedding_json FROM chunks "
+                    "WHERE collection = ? AND (embedding_blob IS NOT NULL OR embedding_json IS NOT NULL)",
+                    (col,),
+                ).fetchall()
+                loaded: list[tuple[int, tuple[float, ...], float]] = []
+                for r in vec_rows:
+                    if r["embedding_blob"] is not None:
+                        v = _unpack_vector(r["embedding_blob"])
+                    else:
+                        v = tuple(json.loads(r["embedding_json"]))
+                    loaded.append((int(r["id"]), v, _norm(v)))
+                _VECTOR_CACHE[cache_key] = loaded
+                cached_vecs = loaded
+
+            if cached_vecs:
                 try:
                     resolved_embed = await engine.resolve_model(embed_model)
                     q_vecs = await engine.embed(texts=[query], model=resolved_embed)
                     if q_vecs:
-                        qv = q_vecs[0]
-                        scored = []
-                        for r in vec_rows:
-                            sim = _cosine(qv, json.loads(r["embedding_json"]))
-                            scored.append((sim, int(r["id"])))
-                        scored.sort(reverse=True)
-                        for rank, (_, cid) in enumerate(scored[: max(top_k * 4, 20)], start=1):
-                            vec_ranks[cid] = rank
+                        qv = tuple(q_vecs[0])
+                        q_norm = _norm(qv)
+                        if q_norm > 0:
+                            scored = []
+                            for cid, vec, v_norm in cached_vecs:
+                                if v_norm > 0 and len(vec) == len(qv):
+                                    dot = sum(x * y for x, y in zip(qv, vec))
+                                    scored.append((dot / (q_norm * v_norm), cid))
+                            scored.sort(reverse=True)
+                            for rank, (_, cid) in enumerate(scored[: max(top_k * 4, 20)], start=1):
+                                vec_ranks[cid] = rank
                 except Exception:
                     pass
 

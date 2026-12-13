@@ -34,10 +34,12 @@ MLX_BASE_URL = os.environ.get("MLX_BASE_URL", "http://localhost:8080/v1").rstrip
 class MLXBackend(Backend):
     """Backend for local Apple Silicon MLX inference servers (`mlx_lm.server`, `vllm-mlx`)."""
 
-    def __init__(self, base_url: str | None = None, timeout: float = 120.0) -> None:
+    def __init__(self, base_url: str | None = None, timeout: float = 120.0, probe_cooldown_s: float = 15.0) -> None:
         resolved = base_url if base_url is not None else os.environ.get("MLX_BASE_URL", MLX_BASE_URL)
         self.base_url = resolved.rstrip("/")
         self.timeout = timeout
+        self.probe_cooldown_s = probe_cooldown_s
+        self._unreachable_until: float = 0.0
         self._client: httpx.AsyncClient | None = None
 
     async def _get_client(self) -> httpx.AsyncClient:
@@ -45,6 +47,11 @@ class MLXBackend(Backend):
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(connect=5.0, read=self.timeout, write=30.0, pool=10.0),
+                limits=httpx.Limits(
+                    max_keepalive_connections=16,
+                    max_connections=32,
+                    keepalive_expiry=60.0,
+                ),
             )
         return self._client
 
@@ -290,11 +297,15 @@ class MLXBackend(Backend):
         )
 
     async def list_models(self) -> list[ModelInfo]:
+        if time.monotonic() < self._unreachable_until:
+            return []
         try:
             client = await self._get_client()
-            resp = await client.get("/models", timeout=2.0)
+            resp = await client.get("/models", timeout=1.0)
             if not resp.is_success:
+                self._unreachable_until = time.monotonic() + self.probe_cooldown_s
                 return []
+            self._unreachable_until = 0.0
             items = resp.json().get("data") or []
             return [
                 ModelInfo(
@@ -306,12 +317,18 @@ class MLXBackend(Backend):
                 if isinstance(item, dict) and item.get("id")
             ]
         except Exception:
+            self._unreachable_until = time.monotonic() + self.probe_cooldown_s
             return []
 
     async def health_check(self) -> bool:
+        if time.monotonic() < self._unreachable_until:
+            return False
         try:
             client = await self._get_client()
-            resp = await client.get("/models", timeout=1.5)
-            return resp.is_success
+            resp = await client.get("/models", timeout=1.0)
+            ok = resp.is_success
+            self._unreachable_until = 0.0 if ok else (time.monotonic() + self.probe_cooldown_s)
+            return ok
         except Exception:
+            self._unreachable_until = time.monotonic() + self.probe_cooldown_s
             return False

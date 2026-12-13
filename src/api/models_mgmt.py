@@ -139,6 +139,8 @@ async def pull_model(body: ModelActionRequest, request: Request) -> StreamingRes
         try:
             async for ev in stream:
                 yield f"data: {json.dumps(ev)}\n\n"
+            if hasattr(engine, "invalidate_model_cache"):
+                engine.invalidate_model_cache()
             yield f"data: {json.dumps({'done': True, 'model': body.model})}\n\n"
         except Exception as e:
             logger.warning("Model pull failed for '%s': %s", bare, e)
@@ -163,6 +165,8 @@ async def unload_model(body: ModelActionRequest, request: Request) -> dict:
         await ollama.unload_model(bare)
     except Exception as e:
         raise http_error(e) from e
+    if hasattr(engine, "invalidate_model_cache"):
+        engine.invalidate_model_cache()
     return {"unloaded": True, "model": body.model}
 
 
@@ -179,4 +183,6 @@ async def delete_model(model_id: str, request: Request) -> dict:
         await ollama.delete_model(bare)
     except Exception as e:
         raise http_error(e) from e
+    if hasattr(engine, "invalidate_model_cache"):
+        engine.invalidate_model_cache()
     return {"deleted": True, "model": model_id}

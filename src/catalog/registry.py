@@ -67,23 +67,44 @@ def _validate_catalog(data: Any) -> dict:
     return data
 
 
+# mtime-keyed in-memory caches so hot-path lookups avoid repeated disk I/O + JSON parsing.
+_JSON_FILE_CACHE: dict[str, tuple[int, int, Any]] = {}
+
+
+def _read_json_cached(path: Path) -> Any | None:
+    try:
+        st = path.stat()
+    except OSError:
+        _JSON_FILE_CACHE.pop(str(path), None)
+        return None
+    key = str(path)
+    cached = _JSON_FILE_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    data = json.loads(path.read_text(encoding="utf-8"))
+    _JSON_FILE_CACHE[key] = (st.st_mtime_ns, st.st_size, data)
+    return data
+
+
 def load_bundled_catalog() -> dict:
-    return _validate_catalog(json.loads(BUNDLED_CATALOG_PATH.read_text(encoding="utf-8")))
+    data = _read_json_cached(BUNDLED_CATALOG_PATH)
+    return _validate_catalog(data)
 
 
 def load_catalog() -> dict:
     """Load the newest valid catalog between bundled models.json and ~/.localforge/catalog.json."""
     bundled = load_bundled_catalog()
     user_path = _user_catalog_path()
-    if user_path.is_file():
-        try:
-            cached = _validate_catalog(json.loads(user_path.read_text(encoding="utf-8")))
+    try:
+        raw = _read_json_cached(user_path)
+        if raw is not None:
+            cached = _validate_catalog(raw)
             if _parse_version_tuple(cached.get("catalog_version", "0")) >= _parse_version_tuple(
                 bundled.get("catalog_version", "0")
             ):
                 return cached
-        except Exception as e:
-            logger.warning("Ignoring invalid cached catalog at %s: %s", user_path, e)
+    except Exception as e:
+        logger.warning("Ignoring invalid cached catalog at %s: %s", user_path, e)
     return bundled
 
 
@@ -108,10 +129,8 @@ async def refresh_catalog(url: str | None = None, timeout: float = 10.0) -> dict
 
 def load_aliases() -> dict[str, str]:
     path = _config_path()
-    if not path.is_file():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _read_json_cached(path)
         raw = data.get("aliases", {}) if isinstance(data, dict) else {}
         return {str(k): str(v) for k, v in raw.items() if k in ROLE_ALIASES and isinstance(v, str) and v.strip()}
     except Exception:
@@ -132,6 +151,7 @@ def save_aliases(aliases: dict[str, str]) -> dict[str, str]:
             existing = {}
     existing["aliases"] = cleaned
     path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    _JSON_FILE_CACHE.pop(str(path), None)
     return cleaned
 
 

@@ -6,10 +6,14 @@ import os
 import platform
 import shutil
 import subprocess
+import time
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import psutil
+
+_DISK_CACHE: tuple[float, float] = (0.0, 0.0)  # (expires_monotonic, free_disk_gb)
 
 
 @dataclass(frozen=True)
@@ -104,23 +108,45 @@ def _ollama_storage_path() -> Path:
     return Path.home()
 
 
-def detect_hardware() -> HardwareProfile:
-    """Inspect current host CPU/chip, RAM, GPU, and free disk space for model downloads."""
+@lru_cache(maxsize=1)
+def _static_host_info() -> tuple[str, str, str, float, str | None, str | None, float | None, str]:
+    """
+    Probe immutable host hardware properties once per process.
+    Avoids spawning `sysctl` / `nvidia-smi` subprocesses on every inference request.
+    """
     sys_name = platform.system()
     arch = platform.machine()
-    vm = psutil.virtual_memory()
-    total_ram_gb = round(vm.total / (1024**3), 1)
-    available_ram_gb = round(vm.available / (1024**3), 1)
-
-    try:
-        disk = shutil.disk_usage(_ollama_storage_path())
-        free_disk_gb = round(disk.free / (1024**3), 1)
-    except Exception:
-        free_disk_gb = 0.0
-
+    total_ram_gb = round(psutil.virtual_memory().total / (1024**3), 1)
     chip = _detect_chip()
     vendor, gpu_name, gpu_vram_gb = _detect_gpu(sys_name, arch, chip, total_ram_gb)
     tier = classify_tier(total_ram_gb, gpu_vram_gb)
+    return sys_name, arch, chip, total_ram_gb, vendor, gpu_name, gpu_vram_gb, tier
+
+
+def get_hardware_tier() -> str:
+    """Sub-microsecond hardware tier lookup backed by the cached static probe."""
+    return _static_host_info()[7]
+
+
+def detect_hardware(*, include_disk: bool = True) -> HardwareProfile:
+    """Inspect current host CPU/chip, RAM, GPU, and free disk space without hot-path subprocesses."""
+    sys_name, arch, chip, total_ram_gb, vendor, gpu_name, gpu_vram_gb, tier = _static_host_info()
+    vm = psutil.virtual_memory()
+    available_ram_gb = round(vm.available / (1024**3), 1)
+
+    free_disk_gb = 0.0
+    if include_disk:
+        global _DISK_CACHE
+        now = time.monotonic()
+        if now < _DISK_CACHE[0]:
+            free_disk_gb = _DISK_CACHE[1]
+        else:
+            try:
+                disk = shutil.disk_usage(_ollama_storage_path())
+                free_disk_gb = round(disk.free / (1024**3), 1)
+                _DISK_CACHE = (now + 30.0, free_disk_gb)
+            except Exception:
+                free_disk_gb = 0.0
 
     return HardwareProfile(
         platform=sys_name,
