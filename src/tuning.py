@@ -12,7 +12,7 @@ import os
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from src.catalog.registry import load_catalog, localforge_home
+from src.catalog.registry import _JSON_FILE_CACHE, _read_json_cached, load_catalog, localforge_home
 from src.hardware import HardwareProfile
 
 # Stable power-of-two context buckets avoid thrashing/reloading KV cache on every turn.
@@ -163,10 +163,8 @@ def _config_path():
 
 def load_tuning_config() -> dict[str, Any]:
     path = _config_path()
-    if not path.is_file():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _read_json_cached(path)
         val = data.get("tuning", {}) if isinstance(data, dict) else {}
         return val if isinstance(val, dict) else {}
     except Exception:
@@ -186,4 +184,5 @@ def save_tuning_config(tuning: dict[str, Any]) -> dict[str, Any]:
             existing = {}
     existing["tuning"] = tuning
     path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    _JSON_FILE_CACHE.pop(str(path), None)
     return tuning

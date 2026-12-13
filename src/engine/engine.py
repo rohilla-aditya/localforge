@@ -13,8 +13,10 @@ from src.backends.huggingface import HuggingFaceBackend
 from src.backends.gemma4 import Gemma4Backend
 from src.backends.mlx import MLXBackend
 from src.catalog.registry import ROLE_ALIASES, resolve_role_alias
+from src.engine.cache import TTLLRUCache, make_embedding_cache_key
 from src.engine.router import route_smart_model
-from src.hardware import detect_hardware
+from src.engine.scheduler import EmbeddingBatcher, ModelAffinityScheduler
+from src.hardware import detect_hardware, get_hardware_tier
 from src.models.schemas import DEFAULT_MODEL, InferenceResponse, ModelInfo, Timings, UsageInfo
 
 logger = logging.getLogger(__name__)
@@ -49,6 +51,51 @@ class InferenceEngine:
             "huggingface": HuggingFaceBackend(),
         }
         self.last_route_reason: str | None = None
+        self.last_queue_wait_ms: float = 0.0
+
+        # TTL-cached parallel model discovery (eliminates per-request /api/tags + MLX probes)
+        self._model_cache_ttl_s = float(os.environ.get("LOCALFORGE_MODEL_CACHE_TTL", "10.0"))
+        self._model_cache: list[ModelInfo] | None = None
+        self._model_cache_expires: float = 0.0
+
+        # Hardware-aware model-affinity concurrency scheduler
+        tier = get_hardware_tier()
+        default_conc = 1 if tier == "8gb" else (2 if tier in ("16gb", "24gb") else 4)
+        max_conc = int(os.environ.get("LOCALFORGE_MAX_CONCURRENT", str(default_conc)))
+        self.scheduler = ModelAffinityScheduler(
+            max_concurrent=max_conc,
+            single_model_exclusive=(tier != "32gb+"),
+            starvation_window_s=float(os.environ.get("LOCALFORGE_STARVATION_WINDOW_S", "10.0")),
+        )
+
+        # Bounded caches & embedding micro-batcher
+        self.response_cache: TTLLRUCache[GenerationResult] = TTLLRUCache(
+            max_entries=int(os.environ.get("LOCALFORGE_RESPONSE_CACHE_SIZE", "256")),
+            ttl_seconds=float(os.environ.get("LOCALFORGE_RESPONSE_CACHE_TTL", "300.0")),
+        )
+        self.embedding_cache: TTLLRUCache[list[float]] = TTLLRUCache(
+            max_entries=int(os.environ.get("LOCALFORGE_EMBED_CACHE_SIZE", "4096")),
+            ttl_seconds=float(os.environ.get("LOCALFORGE_EMBED_CACHE_TTL", "1800.0")),
+        )
+        self.embedding_batcher = EmbeddingBatcher(
+            window_ms=float(os.environ.get("LOCALFORGE_EMBED_BATCH_WINDOW_MS", "10.0")),
+            max_batch_size=int(os.environ.get("LOCALFORGE_EMBED_MAX_BATCH", "64")),
+        )
+
+    def invalidate_model_cache(self) -> None:
+        """Immediately expire cached model inventory (called on pull/delete/unload)."""
+        self._model_cache = None
+        self._model_cache_expires = 0.0
+
+    def performance_snapshot(self) -> dict:
+        return {
+            "scheduler": self.scheduler.snapshot(),
+            "response_cache": self.response_cache.stats(),
+            "embedding_cache": self.embedding_cache.stats(),
+            "embedding_batcher": self.embedding_batcher.stats(),
+            "model_cache_ttl_s": self._model_cache_ttl_s,
+            "model_cache_warm": self._model_cache is not None and time.monotonic() < self._model_cache_expires,
+        }
 
     async def resolve_model(
         self,
@@ -157,13 +204,15 @@ class InferenceEngine:
     async def _traced_generate(
         self, model: str, call, *, resolve_ctx: dict | None = None
     ) -> tuple[GenerationResult, str, float, str]:
-        """Run a non-streaming backend call, recording model/backend/stats/errors on the request trace."""
+        """Run a non-streaming backend call under the model-affinity scheduler."""
         resolved_model = await self.resolve_model(model, **(resolve_ctx or {}))
         backend, bare_model = self._resolve(resolved_model)
         trace = self._trace(resolved_model, backend)
         start = time.perf_counter()
         try:
-            result = await call(backend, bare_model)
+            async with self.scheduler.acquire(resolved_model) as wait_ms:
+                self.last_queue_wait_ms = wait_ms
+                result = await call(backend, bare_model)
         except Exception as e:
             if trace is not None:
                 trace.fail(e)
@@ -176,20 +225,22 @@ class InferenceEngine:
     async def _traced_stream(
         self, model: str, call, *, resolve_ctx: dict | None = None
     ) -> AsyncIterator[StreamChunk]:
-        """Run a streaming backend call, recording time to first token, stats and errors on the trace."""
+        """Run a streaming backend call under the model-affinity scheduler (releases slot on disconnect)."""
         resolved_model = await self.resolve_model(model, **(resolve_ctx or {}))
         backend, bare_model = self._resolve(resolved_model)
         trace = self._trace(resolved_model, backend)
         if trace is not None:
             trace.stream = True
         try:
-            async for chunk in call(backend, bare_model):
-                if trace is not None:
-                    if chunk.text or chunk.thinking or chunk.tool_calls:
-                        trace.first_token()
-                    if chunk.stats is not None:
-                        trace.stats = chunk.stats
-                yield chunk
+            async with self.scheduler.acquire(resolved_model) as wait_ms:
+                self.last_queue_wait_ms = wait_ms
+                async for chunk in call(backend, bare_model):
+                    if trace is not None:
+                        if chunk.text or chunk.thinking or chunk.tool_calls:
+                            trace.first_token()
+                        if chunk.stats is not None:
+                            trace.stats = chunk.stats
+                    yield chunk
         except Exception as e:
             if trace is not None:
                 trace.fail(e)
@@ -309,31 +360,70 @@ class InferenceEngine:
         texts: list[str],
         model: str,
     ) -> list[list[float]]:
+        if not texts:
+            return []
         backend, bare_model = self._resolve(model)
         trace = self._trace(model, backend)
         try:
-            return await backend.embed(texts=texts, model=bare_model)
+            results: list[list[float] | None] = [None] * len(texts)
+            missing_indices: list[int] = []
+            missing_texts: list[str] = []
+            for idx, txt in enumerate(texts):
+                cached = self.embedding_cache.get(make_embedding_cache_key(model, txt))
+                if cached is not None:
+                    results[idx] = cached
+                else:
+                    missing_indices.append(idx)
+                    missing_texts.append(txt)
+
+            if missing_texts:
+                computed = await self.embedding_batcher.submit(
+                    model,
+                    missing_texts,
+                    lambda batch: backend.embed(texts=batch, model=bare_model),
+                )
+                for idx, txt, vec in zip(missing_indices, missing_texts, computed):
+                    self.embedding_cache.set(make_embedding_cache_key(model, txt), vec)
+                    results[idx] = vec
+
+            return [v for v in results if v is not None]
         except Exception as e:
             if trace is not None:
                 trace.fail(e)
             raise
 
-    async def list_all_models(self) -> list[ModelInfo]:
+    async def list_all_models(self, *, force_refresh: bool = False) -> list[ModelInfo]:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._model_cache is not None
+            and self._model_cache_ttl_s > 0
+            and now < self._model_cache_expires
+        ):
+            return list(self._model_cache)
+
+        async def _fetch_one(backend: Backend) -> list[ModelInfo]:
+            try:
+                return await backend.list_models()
+            except Exception as e:
+                logger.warning("Failed to list models from backend: %s", e)
+                return []
+
+        per_backend = await asyncio.gather(*(_fetch_one(b) for b in self.backends.values()))
         all_models: list[ModelInfo] = []
         seen_ids: set[str] = set()
         seen_bare: set[str] = set()
-        for backend in self.backends.values():
-            try:
-                models = await backend.list_models()
-                for m in models:
-                    bare = m.id.removeprefix("ollama/")
-                    if m.id in seen_ids or (m.backend == "ollama" and bare in seen_bare):
-                        continue
-                    all_models.append(m)
-                    seen_ids.add(m.id)
-                    seen_bare.add(bare)
-            except Exception as e:
-                logger.warning("Failed to list models from backend: %s", e)
+        for models in per_backend:
+            for m in models:
+                bare = m.id.removeprefix("ollama/")
+                if m.id in seen_ids or (m.backend == "ollama" and bare in seen_bare):
+                    continue
+                all_models.append(m)
+                seen_ids.add(m.id)
+                seen_bare.add(bare)
+
+        self._model_cache = list(all_models)
+        self._model_cache_expires = time.monotonic() + self._model_cache_ttl_s
         return all_models
 
     async def health_all(self) -> dict[str, bool]:

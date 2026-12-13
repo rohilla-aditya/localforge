@@ -30,6 +30,7 @@ from src.backends.base import (
     StreamChunk,
     UnsupportedFeatureError,
 )
+from src.engine.cache import clone_cached_result, make_chat_cache_key
 from src.engine.engine import _timings
 from src.engine.repair import heal_structured_output, heal_tool_calls
 from src.engine.verified import VERIFIED_MODES, run_verified_chat
@@ -278,17 +279,53 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
 
     if not body.stream:
         verification_badge: str | None = None
+        cache_status: str | None = None
+        cache_ctrl = (request.headers.get("cache-control") or "").lower()
+        cache_obj = getattr(engine, "response_cache", None)
+        cacheable = (
+            cache_obj is not None
+            and args["temperature"] <= 0.05
+            and quality_mode is None
+            and "no-cache" not in cache_ctrl
+            and "no-store" not in cache_ctrl
+        )
+        cache_key = (
+            make_chat_cache_key(
+                model=resolved_model,
+                messages=args["messages"],
+                temperature=args["temperature"],
+                max_tokens=args["max_tokens"],
+                think=args["think"],
+                stop=args["stop"],
+                response_format=args["response_format"],
+                tools=args["tools"],
+            )
+            if cacheable
+            else None
+        )
+        cached_hit = cache_obj.get(cache_key) if cache_key is not None else None
+
         try:
-            if quality_mode:
-                result, verification_badge = await run_verified_chat(engine, args, mode=quality_mode)
+            if cached_hit is not None:
+                result = clone_cached_result(cached_hit)
+                cache_status = "HIT"
+                if trace is not None:
+                    trace.stats = result.stats
             else:
-                result = await engine.chat(**args)
-            if repair_enabled and rf is not None:
-                result, rf_badge = await heal_structured_output(engine, args, result, rf)
-                verification_badge = rf_badge or verification_badge
-            if repair_enabled and tools and result.tool_calls:
-                result, tc_badge = await heal_tool_calls(engine, args, result, tools)
-                verification_badge = tc_badge or verification_badge
+                if cache_key is not None:
+                    cache_status = "MISS"
+                if quality_mode:
+                    result, verification_badge = await run_verified_chat(engine, args, mode=quality_mode)
+                else:
+                    result = await engine.chat(**args)
+                if repair_enabled and rf is not None:
+                    result, rf_badge = await heal_structured_output(engine, args, result, rf)
+                    verification_badge = rf_badge or verification_badge
+                if repair_enabled and tools and result.tool_calls:
+                    result, tc_badge = await heal_tool_calls(engine, args, result, tools)
+                    verification_badge = tc_badge or verification_badge
+                if cache_key is not None and not result.tool_calls:
+                    cache_obj.set(cache_key, result)
         except Exception as e:
             raise backend_error(e) from e
         timings = _timings(result.stats)
@@ -311,8 +348,13 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         headers = {"X-Localforge-Resolved-Model": resolved_model}
         if verification_badge:
             headers["X-Localforge-Verification"] = verification_badge
+        if cache_status:
+            headers["X-Localforge-Cache"] = cache_status
         if getattr(engine, "last_route_reason", None):
             headers["X-Localforge-Route"] = str(engine.last_route_reason)
+        q_wait = getattr(engine, "last_queue_wait_ms", 0.0)
+        if isinstance(q_wait, (int, float)) and q_wait > 0:
+            headers["X-Localforge-Queue-Wait-Ms"] = f"{q_wait:.2f}"
         return JSONResponse(comp.model_dump(exclude_none=True), headers=headers)
 
     include_usage = bool(body.stream_options and body.stream_options.include_usage)
@@ -363,7 +405,7 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
 
 
 def _sse(payload: dict | str) -> str:
-    return f"data: {payload if isinstance(payload, str) else json.dumps(payload)}\n\n"
+    return f"data: {payload if isinstance(payload, str) else json.dumps(payload, separators=(',', ':'))}\n\n"
 
 
 async def _stream_events(

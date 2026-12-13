@@ -102,6 +102,7 @@ async def system_status(request: Request) -> dict:
             pulled_ids = set()
     rec = recommend_for_hardware(profile, pulled_ids)
 
+    perf = engine.performance_snapshot() if hasattr(engine, "performance_snapshot") else None
     return {
         "status": "ok" if any(backends.values()) else "degraded",
         "version": "0.2.0",
@@ -111,6 +112,7 @@ async def system_status(request: Request) -> dict:
         "host": profile.to_dict(),
         "backends": backends,
         "loaded_models": loaded_models,
+        "performance": perf,
     }
 
 
@@ -122,11 +124,13 @@ async def system_tuning(request: Request) -> dict:
     engine = request.app.state.engine
     mlx_backend = engine.backends.get("mlx") if hasattr(engine, "backends") else None
     mlx_healthy = await mlx_backend.health_check() if mlx_backend is not None else False
+    perf = engine.performance_snapshot() if hasattr(engine, "performance_snapshot") else None
     return {
         "host": profile.to_dict(),
         "recommended": rec.to_dict(),
         "active_config": load_tuning_config(),
         "mlx_running": mlx_healthy,
+        "performance": perf,
     }
 
 

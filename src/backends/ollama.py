@@ -15,7 +15,7 @@ from src.backends.base import (
     ModelNotFoundError,
     StreamChunk,
 )
-from src.hardware import detect_hardware
+from src.hardware import get_hardware_tier
 from src.models.schemas import ModelInfo
 from src.tuning import bucket_num_ctx, estimate_tokens, get_model_sampling_profile, load_tuning_config
 
@@ -39,6 +39,11 @@ class OllamaBackend(Backend):
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=httpx.Timeout(connect=10.0, read=self.timeout, write=30.0, pool=10.0),
+                limits=httpx.Limits(
+                    max_keepalive_connections=20,
+                    max_connections=50,
+                    keepalive_expiry=60.0,
+                ),
             )
         return self._client
 
@@ -164,7 +169,7 @@ class OllamaBackend(Backend):
         auto_ctx = os.environ.get("LOCALFORGE_AUTO_CTX") == "1" or bool(cfg.get("bucket_ctx_enabled"))
         opts = payload.setdefault("options", {})
         if auto_ctx and "num_ctx" not in opts:
-            tier = cfg.get("tier") or detect_hardware().tier
+            tier = cfg.get("tier") or get_hardware_tier()
             est = estimate_tokens(messages=messages, prompt=prompt, system=system)
             opts["num_ctx"] = bucket_num_ctx(est, max_tokens=max_tokens, tier=tier)
 
